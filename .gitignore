@@ -1,0 +1,20 @@
+# Personal downloaded pins, generated outputs & runtime sessions
+pins/
+pins1pages/
+webapp/sessions/
+webapp/.pinterest_config.json
+
+# Python & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Environment & OS files
+.env
+.env.*
+.DS_Store
+Thumbs.db
+*.log

@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#f8fafc" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#09090b" media="(prefers-color-scheme: dark)" />
+  <title>Sticky Studio — Sticker Sayfa Oluşturucu</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="shortcut icon" href="/favicon.ico" />
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("sticky-theme");
+        if (t === "light" || t === "dark") {
+          document.documentElement.dataset.theme = t;
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-head">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <defs>
+                <linearGradient id="logoGrad" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#6366F1"/>
+                  <stop offset="55%" stop-color="#8B5CF6"/>
+                  <stop offset="100%" stop-color="#EC4899"/>
+                </linearGradient>
+                <linearGradient id="logoPeel" x1="38" y1="38" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.96"/>
+                  <stop offset="100%" stop-color="#E0E7FF" stop-opacity="0.72"/>
+                </linearGradient>
+              </defs>
+              <path d="M18 6H46C52.627 6 58 11.373 58 18V39.2C58 41.3 57.16 43.3 55.68 44.78L44.78 55.68C43.3 57.16 41.3 58 39.2 58H18C11.373 58 6 52.627 6 46V18C6 11.373 11.373 6 18 6Z" fill="url(#logoGrad)"/>
+              <path d="M27.5 18.5C28.4 23.9 31.1 26.6 36.5 27.5C31.1 28.4 28.4 31.1 27.5 36.5C26.6 31.1 23.9 28.4 18.5 27.5C23.9 26.6 26.6 23.9 27.5 18.5Z" fill="#FFFFFF"/>
+              <circle cx="38.5" cy="19.5" r="2.6" fill="#FFFFFF" fill-opacity="0.9"/>
+              <path d="M39 57.8V45C39 41.686 41.686 39 45 39H57.8C57.6 41.1 56.7 43.1 55.2 44.6L44.6 55.2C43.1 56.7 41.1 57.6 39 57.8Z" fill="url(#logoPeel)"/>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <h1>Sticky Studio</h1>
+            <p class="subtitle">cm ölçekli, kesime hazır sticker sayfaları</p>
+          </div>
+        </div>
+
+        <button type="button" id="btn-theme-toggle" class="theme-toggle" title="Tema değiştir" aria-label="Tema değiştir">
+          <svg class="icon-sun" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="5"/>
+            <line x1="12" y1="1" x2="12" y2="3"/>
+            <line x1="12" y1="21" x2="12" y2="23"/>
+            <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/>
+            <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/>
+            <line x1="1" y1="12" x2="3" y2="12"/>
+            <line x1="21" y1="12" x2="23" y2="12"/>
+            <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/>
+            <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>
+          </svg>
+          <svg class="icon-moon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+        </button>
+      </div>
+
+      <nav class="stepper" aria-label="İşlem adımları">
+        <button class="step-pill active" data-step="1" id="pill-1">
+          <span class="step-num">1</span>
+          <span class="step-label">Pinler</span>
+        </button>
+        <button class="step-pill" data-step="2" id="pill-2">
+          <span class="step-num">2</span>
+          <span class="step-label">Şekiller</span>
+          <span class="pill-count" id="pill-count-2">0</span>
+        </button>
+        <button class="step-pill" data-step="3" id="pill-3">
+          <span class="step-num">3</span>
+          <span class="step-label">Temizle</span>
+          <span class="pill-count" id="pill-count-3">0</span>
+        </button>
+        <button class="step-pill" data-step="4" id="pill-4">
+          <span class="step-num">4</span>
+          <span class="step-label">Sayfalar</span>
+          <span class="pill-count" id="pill-count-4">0</span>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Toast / Status -->
+    <div id="status-bar" class="status-bar hidden" role="status">
+      <span id="status-dot" class="status-dot"></span>
+      <span id="status-text"></span>
+      <button id="status-close" class="status-close" aria-label="Kapat">×</button>
+    </div>
+
+    <!-- STEP 1: IMPORT PINS VIA PINTEREST BOARD URL OR LOCAL FILE UPLOAD -->
+    <section id="panel-1" class="panel active">
+      <div class="panel-head">
+        <div>
+          <h2>Görselleri Aktar</h2>
+          <p class="hint">Herkese açık Pinterest pano bağlantısı girin veya cihazınızdan görsel yükleyin.</p>
+        </div>
+        <button id="btn-clear-sources" class="btn btn-ghost btn-sm" disabled>Listeyi Temizle</button>
+      </div>
+
+      <div class="import-grid">
+        <div class="card collector-card m-0">
+          <div class="card-title-row">
+            <h3>Pinterest Pano Bağlantısı</h3>
+            <span class="tag-pill green">Tam Pano</span>
+          </div>
+          <div class="url-row">
+            <input
+              id="pinterest-url"
+              type="url"
+              placeholder="https://tr.pinterest.com/kullanici/pano-adi/"
+              value=""
+            />
+            <button id="btn-fetch-pinterest" class="btn btn-primary">Pinleri Getir</button>
+          </div>
+          <label class="inline-check">
+            <input id="fetch-replace" type="checkbox" checked />
+            Mevcut görsel listesini değiştir
+          </label>
+          <p class="micro-note">
+            Panodaki tüm pinler (alt bölümler dahil) <code>/originals/</code> kalitesinde çekilir.
+          </p>
+        </div>
+
+        <div class="card">
+          <h3>Cihazdan Görsel Yükle</h3>
+          <div id="dropzone" class="dropzone" tabindex="0">
+            <div class="drop-icon" aria-hidden="true">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="17 8 12 3 7 8"/>
+                <line x1="12" y1="3" x2="12" y2="15"/>
+              </svg>
+            </div>
+            <p><strong>Görselleri sürükleyin</strong> veya seçin</p>
+            <span class="micro-note">PNG, JPG, WEBP · çoklu seçim</span>
+            <input id="file-input" type="file" accept="image/*" multiple hidden />
+          </div>
+        </div>
+      </div>
+
+      <div class="section-bar">
+        <div class="section-title">
+          <h3>Görseller</h3>
+          <span class="badge" id="source-count-badge">0</span>
+        </div>
+        <button id="btn-go-step-2" class="btn btn-primary" disabled>
+          Şekilleri Ayır →
+        </button>
+      </div>
+
+      <div id="source-grid" class="thumb-grid">
+        <div class="empty-state">Henüz görsel eklenmedi. Pinterest pano bağlantısı girin veya görsel yükleyin.</div>
+      </div>
+    </section>
+
+    <!-- STEP 2: SELECT MULTI-SHEETS & CLASSIFY INTO 3 CATEGORIES (BEFORE BG REMOVAL) -->
+    <section id="panel-2" class="panel">
+      <div class="panel-head">
+        <div>
+          <h2>Tam Sayfaları Seç &amp; Şekilleri Ayır</h2>
+          <p class="hint">Çoklu sayfalardan ayıklanacakları belirleyin, ardından <strong>Unique</strong>, <strong>Dörtgen</strong> ve <strong>Tam Sayfa</strong> gruplarını onaylayın.</p>
+        </div>
+        <button class="btn btn-ghost btn-sm" data-goto="1">← Pinlere Dön</button>
+      </div>
+
+      <!-- 2A: Multi-sticker sheet selection -->
+      <div class="card sheet-select-card" id="sheet-select-card">
+        <div class="collector-head">
+          <div>
+            <h3 class="m-0">Çoklu Sticker Sayfaları <span class="badge" id="detected-sheet-count">0</span></h3>
+            <p class="micro-note m-0" id="sheet-select-hint">Taranıyor… İşaretli sayfalar parçalara ayrılır, diğerleri <strong>Tam Sayfa</strong> kalır.</p>
+          </div>
+          <div class="bar-actions flex-wrap">
+            <div class="num-field">
+              <span>Min. px²</span>
+              <input id="opt-min-area" type="number" min="100" max="20000" step="100" value="1200" />
+            </div>
+            <button id="btn-rescan-sheets" class="btn btn-ghost btn-sm">Yeniden Tara</button>
+            <button id="btn-sheets-all-extract" class="btn btn-ghost btn-sm">Tümünü Ayıkla</button>
+            <button id="btn-sheets-all-keep" class="btn btn-ghost btn-sm">Hepsi Tam Sayfa</button>
+            <button id="btn-split" class="btn btn-primary btn-sm">Seçime Göre Ayır →</button>
+          </div>
+        </div>
+        <div id="detected-sheets-grid" class="detected-sheets-grid">
+          <div class="empty-state compact">Çoklu sticker sayfaları taranıyor…</div>
+        </div>
+      </div>
+
+      <!-- 2B: 3-Category review -->
+      <div class="section-bar">
+        <div class="filter-bar">
+          <button class="filter-chip active" data-filter="split">Tümü (<span id="cnt-all">0</span>)</button>
+          <button class="filter-chip" data-filter="unique">Unique (<span id="cnt-unique">0</span>)</button>
+          <button class="filter-chip" data-filter="rect">Dörtgen (<span id="cnt-rect">0</span>)</button>
+          <button class="filter-chip" data-filter="sheet">Tam Sayfa (<span id="cnt-sheet">0</span>)</button>
+          <button class="filter-chip" data-filter="excluded">Hariç (<span id="cnt-excluded">0</span>)</button>
+        </div>
+        <div class="bar-actions">
+          <button id="btn-select-all" class="btn btn-ghost btn-sm">Tümünü Dahil Et</button>
+          <button id="btn-go-step-3" class="btn btn-primary" disabled>
+            Onayla &amp; Temizle →
+          </button>
+        </div>
+      </div>
+
+      <div id="suspect-box" class="alert-box hidden"></div>
+
+      <div id="sticker-review-container">
+        <div class="empty-state">Yukarıdan çoklu sayfaları seçip "Seçime Göre Ayır →" düğmesine basın.</div>
+      </div>
+    </section>
+
+    <!-- STEP 3: CLEAN BACKGROUNDS (USING CONFIRMED CLASSIFICATION) -->
+    <section id="panel-3" class="panel">
+      <div class="panel-head">
+        <div>
+          <h2>Arka Planı Temizle</h2>
+          <p class="hint"><strong>Unique</strong> görsellerin arka planı temizlenir, <strong>Dörtgen</strong> ve <strong>Tam Sayfa</strong> görsellerin içi korunur.</p>
+        </div>
+        <button class="btn btn-ghost btn-sm" data-goto="2">← Şekillere Dön</button>
+      </div>
+
+      <div class="card controls-card">
+        <div class="controls-row">
+          <label class="toggle-chip">
+            <input id="opt-remove-bg" type="checkbox" checked />
+            Arka planı temizle
+          </label>
+          <label class="toggle-chip">
+            <input id="opt-preserve-alpha" type="checkbox" checked />
+            Mevcut şeffaflığı koru
+          </label>
+          <div class="num-field">
+            <span>Tolerans</span>
+            <input id="opt-bg-tol" type="number" min="4" max="60" step="1" value="20" />
+          </div>
+          <button id="btn-clean" class="btn btn-primary btn-sm">Yeniden Temizle</button>
+        </div>
+      </div>
+
+      <div class="section-bar">
+        <div class="section-title">
+          <h3>Hazır Stickerlar</h3>
+          <span class="badge" id="cleaned-count-badge">0</span>
+        </div>
+        <button id="btn-go-step-4" class="btn btn-primary" disabled>
+          Kağıda Yerleştir →
+        </button>
+      </div>
+
+      <div id="cleaned-grid" class="sticker-grid">
+        <div class="empty-state">Arka planları temizlemek için "Yeniden Temizle" düğmesine basın.</div>
+      </div>
+    </section>
+
+    <!-- STEP 4: LAYOUT & EXPORT -->
+    <section id="panel-4" class="panel">
+      <div class="panel-head">
+        <div>
+          <h2>Kağıda Yerleştir &amp; İndir</h2>
+          <p class="hint">Her kategori için cm boyutunu, kağıt türünü ve şeffaf/beyaz arka planı belirleyin.</p>
+        </div>
+        <button class="btn btn-ghost btn-sm" data-goto="3">← Temizlemeye Dön</button>
+      </div>
+
+      <div class="layout-split">
+        <aside class="card settings-panel">
+          <h3>Boyutlandırma</h3>
+
+          <div class="rule-box rect-box">
+            <div class="rule-title"><span class="dot rect"></span> Dörtgen (Kare / Dikdörtgen)</div>
+            <div class="field-pair">
+              <select id="opt-rect-axis">
+                <option value="width" selected>Genişlik</option>
+                <option value="height">Yükseklik</option>
+              </select>
+              <div class="unit-input">
+                <input id="opt-rect-cm" type="number" min="0.5" max="20" step="0.1" value="2.0" />
+                <span>cm</span>
+              </div>
+            </div>
+            <small>Oran korunarak boyutlandırılır.</small>
+          </div>
+
+          <div class="rule-box unique-box">
+            <div class="rule-title"><span class="dot unique"></span> Unique (Özel Şekilli)</div>
+            <div class="field-pair">
+              <select id="opt-unique-axis">
+                <option value="height" selected>Yükseklik</option>
+                <option value="width">Genişlik</option>
+              </select>
+              <div class="unit-input">
+                <input id="opt-unique-cm" type="number" min="0.5" max="20" step="0.1" value="1.5" />
+                <span>cm</span>
+              </div>
+            </div>
+            <small>Oran korunarak boyutlandırılır.</small>
+          </div>
+
+          <div class="rule-box sheet-box">
+            <div class="rule-title"><span class="dot sheet"></span> Tam Sayfa (Ayıklanmayan)</div>
+            <div class="field-pair">
+              <select id="opt-sheet-axis">
+                <option value="width" selected>Genişlik</option>
+                <option value="height">Yükseklik</option>
+              </select>
+              <div class="unit-input">
+                <input id="opt-sheet-cm" type="number" min="1.0" max="40" step="0.5" value="7.0" />
+                <span>cm</span>
+              </div>
+            </div>
+            <small>Bütün sayfa oran korunarak yerleştirilir.</small>
+          </div>
+
+          <hr />
+          <h3>Kağıt &amp; Baskı</h3>
+
+          <label class="field-label">Kağıt Boyutu</label>
+          <select id="opt-paper-preset">
+            <option value="21.0x29.7" selected>A4 (21.0 × 29.7 cm)</option>
+            <option value="14.8x21.0">A5 (14.8 × 21.0 cm)</option>
+            <option value="29.7x42.0">A3 (29.7 × 42.0 cm)</option>
+            <option value="21.59x27.94">Letter (21.59 × 27.94 cm)</option>
+            <option value="custom">Özel (cm)</option>
+          </select>
+
+          <div class="field-pair mt-8">
+            <div class="unit-input">
+              <input id="opt-paper-w" type="number" min="5" max="100" step="0.1" value="21.0" />
+              <span>G cm</span>
+            </div>
+            <div class="unit-input">
+              <input id="opt-paper-h" type="number" min="5" max="150" step="0.1" value="29.7" />
+              <span>Y cm</span>
+            </div>
+          </div>
+
+          <div class="field-pair mt-8">
+            <div>
+              <label class="field-label">DPI</label>
+              <select id="opt-dpi">
+                <option value="150">150 DPI</option>
+                <option value="300" selected>300 DPI</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">Kağıt Arka Planı</label>
+              <select id="opt-bg-mode">
+                <option value="transparent" selected>Şeffaf (PNG)</option>
+                <option value="white">Beyaz</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="field-pair mt-8">
+            <div>
+              <label class="field-label">Kenar Boşluğu</label>
+              <div class="unit-input">
+                <input id="opt-margin-mm" type="number" min="0" max="30" step="0.5" value="8" />
+                <span>mm</span>
+              </div>
+            </div>
+            <div>
+              <label class="field-label">Sticker Aralığı</label>
+              <div class="unit-input">
+                <input id="opt-gap-mm" type="number" min="0" max="20" step="0.5" value="4" />
+                <span>mm</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="field-pair mt-8">
+            <div>
+              <label class="field-label">Beyaz Kontur</label>
+              <div class="unit-input">
+                <input id="opt-contour-mm" type="number" min="0" max="5" step="0.5" value="2.0" />
+                <span>mm</span>
+              </div>
+            </div>
+            <div class="check-stack">
+              <label class="inline-check">
+                <input id="opt-cutline" type="checkbox" checked />
+                Kesim çizgisi
+              </label>
+              <label class="inline-check">
+                <input id="opt-rect-contour" type="checkbox" />
+                Dörtgene beyaz kenar
+              </label>
+            </div>
+          </div>
+
+          <button id="btn-layout" class="btn btn-primary full-w mt-16">
+            Sayfaları Oluştur
+          </button>
+
+          <div id="export-actions" class="export-actions hidden">
+            <a id="link-zip" class="btn btn-secondary full-w" href="#" download>Tüm Sayfaları İndir (.ZIP)</a>
+            <a id="link-pdf" class="btn btn-ghost full-w" href="#" download>Baskı PDF İndir (.PDF)</a>
+          </div>
+        </aside>
+
+        <div class="preview-area">
+          <div class="section-bar compact">
+            <div id="layout-summary" class="summary-text">Henüz sayfa oluşturulmadı.</div>
+            <label class="toggle-chip">
+              <input id="opt-checker" type="checkbox" checked />
+              Şeffaflık ızgarası
+            </label>
+          </div>
+          <div id="pages-grid" class="pages-grid">
+            <div class="empty-state">Soldaki ölçüleri kontrol edip "Sayfaları Oluştur" düğmesine basın.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Zoom Modal -->
+  <div id="modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop"></div>
+    <div class="modal-content">
+      <div class="modal-head">
+        <span id="modal-title"></span>
+        <div class="bar-actions">
+          <a id="modal-download" class="btn btn-primary btn-sm" href="#" download>PNG İndir</a>
+          <button id="modal-close" class="btn btn-ghost btn-sm">Kapat ×</button>
+        </div>
+      </div>
+      <div id="modal-stage" class="modal-stage checker">
+        <img id="modal-img" alt="Sayfa önizlemesi" />
+      </div>
+    </div>
+  </div>
+
+  <!-- Busy overlay -->
+  <div id="busy" class="busy hidden" aria-live="polite">
+    <div class="busy-card">
+      <div class="spinner"></div>
+      <div id="busy-text">İşleniyor…</div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

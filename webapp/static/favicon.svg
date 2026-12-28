@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="stickyGrad" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="55%" stop-color="#8B5CF6"/>
+      <stop offset="100%" stop-color="#EC4899"/>
+    </linearGradient>
+    <linearGradient id="peelGrad" x1="38" y1="38" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#E0E7FF" stop-opacity="0.72"/>
+    </linearGradient>
+  </defs>
+  <!-- Die-cut sticker base with peeled bottom-right corner -->
+  <path d="M18 6H46C52.627 6 58 11.373 58 18V39.2C58 41.3 57.16 43.3 55.68 44.78L44.78 55.68C43.3 57.16 41.3 58 39.2 58H18C11.373 58 6 52.627 6 46V18C6 11.373 11.373 6 18 6Z" fill="url(#stickyGrad)"/>
+  <!-- Subtle inner border highlight -->
+  <path d="M18 8H46C51.523 8 56 12.477 56 18V38.8C56 40.4 55.36 41.93 54.23 43.06L43.06 54.23C41.93 55.36 40.4 56 38.8 56H18C12.477 56 8 51.523 8 46V18C8 12.477 12.477 8 18 8Z" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1.5"/>
+  <!-- Sparkle emblem (representing unique cut shapes) -->
+  <path d="M27.5 18.5C28.4 23.9 31.1 26.6 36.5 27.5C31.1 28.4 28.4 31.1 27.5 36.5C26.6 31.1 23.9 28.4 18.5 27.5C23.9 26.6 26.6 23.9 27.5 18.5Z" fill="#FFFFFF"/>
+  <circle cx="38.5" cy="19.5" r="2.6" fill="#FFFFFF" fill-opacity="0.88"/>
+  <!-- Peeled corner flap -->
+  <path d="M39 57.8V45C39 41.686 41.686 39 45 39H57.8C57.6 41.1 56.7 43.1 55.2 44.6L44.6 55.2C43.1 56.7 41.1 57.6 39 57.8Z" fill="url(#peelGrad)"/>
+</svg>

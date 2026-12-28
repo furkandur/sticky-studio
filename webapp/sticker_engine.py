@@ -1,0 +1,1201 @@
+"""General-purpose sticker extraction, background removal, and cm-accurate sheet layout engine.
+
+Dependencies: Pillow, numpy, scipy
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, List, Optional, Tuple
+
+import numpy as np
+from PIL import Image, ImageDraw
+from scipy import ndimage
+
+# Known specialized layouts from the user's existing pins/ collection (still works generally on any upload!)
+KNOWN_GRIDS = {
+    "003_859061697722439295.jpg": (3, 4, (0, 1536), (0, 2048), 0),
+    "005_859061697722439048.jpg": (3, 4, (0, 1200), (263, 1865), 1),
+}
+
+KNOWN_RECT_SINGLES = {
+    "017_859061697722439017.jpg",
+    "020_859061697722438971.jpg",
+    "026_859061697722438861.jpg",
+    "045_859061697722437707.jpg",
+    "056_859061697722437687.jpg",
+    "060_859061697722425218.png",
+    "072_859061697722424995.jpg",
+    "082_859061697722381724.jpg",
+}
+
+
+@dataclass
+class ExtractOptions:
+    split_multi: bool = True
+    remove_bg: bool = True
+    bg_tolerance: float = 20.0
+    min_area: int = 1200
+    preserve_alpha: bool = True
+    close_radius: int = 1
+
+
+@dataclass
+class LayoutOptions:
+    paper_w_cm: float = 21.0
+    paper_h_cm: float = 29.7
+    dpi: int = 300
+    rect_axis: str = "width"      # "width" or "height"
+    rect_cm: float = 2.0
+    unique_axis: str = "height"   # "height" or "width"
+    unique_cm: float = 1.5
+    sheet_axis: str = "width"     # "width" or "height"
+    sheet_cm: float = 7.0
+    margin_mm: float = 8.0
+    gap_mm: float = 4.0
+    contour_mm: float = 2.0
+    cutline: bool = True
+    bg_mode: str = "transparent"  # "transparent" or "white"
+    add_contour_to_rect: bool = False
+
+
+def has_real_alpha(rgba: np.ndarray) -> bool:
+    if rgba.shape[2] < 4:
+        return False
+    return float((rgba[:, :, 3] < 128).mean()) > 0.02
+
+
+def border_median_color(rgb: np.ndarray) -> np.ndarray:
+    top = rgb[:4, :, :].reshape(-1, 3)
+    bot = rgb[-4:, :, :].reshape(-1, 3)
+    left = rgb[:, :4, :].reshape(-1, 3)
+    right = rgb[:, -4:, :].reshape(-1, 3)
+    edge = np.concatenate([top, bot, left, right], axis=0)
+    return np.median(edge, axis=0).astype(np.float32)
+
+
+def flood_bg_mask(rgb: np.ndarray, tol: float = 20.0) -> np.ndarray:
+    h, w, _ = rgb.shape
+    bg_col = border_median_color(rgb)
+    dist = np.linalg.norm(rgb.astype(np.float32) - bg_col[None, None, :], axis=2)
+    is_bg = dist <= tol
+    border = np.zeros((h, w), dtype=bool)
+    border[0, :] = border[-1, :] = border[:, 0] = border[:, -1] = True
+    seed = is_bg & border
+    if not seed.any():
+        return np.zeros((h, w), dtype=bool)
+    return ndimage.binary_propagation(seed, mask=is_bg, structure=np.ones((3, 3), dtype=bool))
+
+
+def clean_small_specks(fg: np.ndarray, min_area: int) -> np.ndarray:
+    lbl, n = ndimage.label(fg, structure=np.ones((3, 3)))
+    if n == 0:
+        return fg
+    counts = np.bincount(lbl.ravel())
+    keep = counts >= min_area
+    keep[0] = False
+    return keep[lbl]
+
+
+def smooth_alpha(mask: np.ndarray, sigma: float = 0.7) -> np.ndarray:
+    a = ndimage.gaussian_filter(mask.astype(np.float32) * 255.0, sigma=sigma)
+    return np.clip(a, 0, 255).astype(np.uint8)
+
+
+def crop_rgba(rgba: np.ndarray, pad: int = 2) -> np.ndarray:
+    ys, xs = np.where(rgba[:, :, 3] > 16)
+    if len(xs) == 0:
+        return rgba
+    h, w = rgba.shape[:2]
+    y0 = max(0, int(ys.min()) - pad)
+    y1 = min(h, int(ys.max()) + 1 + pad)
+    x0 = max(0, int(xs.min()) - pad)
+    x1 = min(w, int(xs.max()) + 1 + pad)
+    return rgba[y0:y1, x0:x1]
+
+
+def classify_shape(rgba: np.ndarray, force_rule: Optional[str] = None) -> str:
+    """Return 'rect' or 'unique'."""
+    if force_rule in ("rect", "unique"):
+        return force_rule
+    alpha = rgba[:, :, 3] > 24
+    ys, xs = np.where(alpha)
+    if len(xs) == 0:
+        return "unique"
+    sub = alpha[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+    h, w = sub.shape
+    fill = float(sub.mean())
+    if fill >= 0.89:
+        return "rect"
+    if fill >= 0.85 and h >= 12 and w >= 12:
+        top_cov = float(sub[max(0, h // 12), :].mean())
+        bot_cov = float(sub[min(h - 1, h - 1 - h // 12), :].mean())
+        left_cov = float(sub[:, max(0, w // 12)].mean())
+        right_cov = float(sub[:, min(w - 1, w - 1 - w // 12)].mean())
+        if min(top_cov, bot_cov, left_cov, right_cov) >= 0.85:
+            return "rect"
+    return "unique"
+
+
+def _extract_grid(rgb: np.ndarray, cols: int, rows: int, trim_x: Tuple[int, int], trim_y: Tuple[int, int], inset: int = 0):
+    sub = rgb[trim_y[0]:trim_y[1], trim_x[0]:trim_x[1]]
+    sh, sw, _ = sub.shape
+    cw, ch = sw / cols, sh / rows
+    out = []
+    for r in range(rows):
+        for c in range(cols):
+            x0 = int(round(c * cw)) + inset
+            x1 = int(round((c + 1) * cw)) - inset
+            y0 = int(round(r * ch)) + inset
+            y1 = int(round((r + 1) * ch)) - inset
+            tile = sub[y0:y1, x0:x1]
+            out.append((np.dstack([tile, np.full(tile.shape[:2], 255, dtype=np.uint8)]), False, "rect"))
+    return out
+
+
+def _extract_components(
+    rgb: np.ndarray,
+    fg_mask: np.ndarray,
+    close_radius: int = 0,
+    min_area: int = 1800,
+    fill_holes: bool = True,
+    pad: int = 2,
+    alpha_override: Optional[np.ndarray] = None,
+    force_rule: Optional[str] = None,
+    keep_alpha: bool = False,
+):
+    h, w = rgb.shape[:2]
+    work = fg_mask.copy()
+    if close_radius > 0:
+        yy, xx = np.ogrid[-close_radius:close_radius + 1, -close_radius:close_radius + 1]
+        disk = (xx * xx + yy * yy) <= close_radius * close_radius
+        grp = ndimage.binary_closing(work, structure=disk)
+        if fill_holes:
+            grp = ndimage.binary_fill_holes(grp)
+    else:
+        grp = ndimage.binary_fill_holes(work) if fill_holes else work
+
+    lbl, n = ndimage.label(grp, structure=np.ones((3, 3)))
+    boxes = []
+    for i in range(1, n + 1):
+        comp = lbl == i
+        if int(comp.sum()) < min_area:
+            continue
+        ys, xs = np.where(comp)
+        boxes.append((int(ys.min()), int(xs.min()), int(ys.max()) + 1, int(xs.max()) + 1, i))
+    boxes.sort(key=lambda b: (b[0] // 80, b[1]))
+
+    pieces = []
+    for y0, x0, y1, x1, i in boxes:
+        py0, px0 = max(0, y0 - pad), max(0, x0 - pad)
+        py1, px1 = min(h, y1 + pad), min(w, x1 + pad)
+        comp_crop = lbl[py0:py1, px0:px1] == i
+        if alpha_override is not None:
+            a_crop = np.where(comp_crop, alpha_override[py0:py1, px0:px1], 0).astype(np.uint8)
+        else:
+            raw = fg_mask[py0:py1, px0:px1] & comp_crop
+            if fill_holes:
+                raw = ndimage.binary_fill_holes(raw)
+            a_crop = smooth_alpha(raw)
+        rgba = crop_rgba(np.dstack([rgb[py0:py1, px0:px1], a_crop]), pad=1)
+        if rgba.shape[0] < 14 or rgba.shape[1] < 14:
+            continue
+        pieces.append((rgba, keep_alpha, force_rule))
+    return pieces
+
+
+def _extract_sheet_001(rgb: np.ndarray):
+    sub = rgb[42:938, 52:684]
+    lum = sub.astype(np.float32).mean(axis=2)
+    sat = sub.astype(np.float32).max(axis=2) - sub.astype(np.float32).min(axis=2)
+    fg = clean_small_specks(ndimage.binary_opening(~((lum >= 240) & (sat <= 20)), structure=np.ones((3, 3))), min_area=2000)
+    lbl, n = ndimage.label(fg, structure=np.ones((3, 3)))
+    boxes = []
+    for i in range(1, n + 1):
+        c = lbl == i
+        if int(c.sum()) < 4000:
+            continue
+        ys, xs = np.where(c)
+        boxes.append((int(ys.min()), int(xs.min()), int(ys.max()) + 1, int(xs.max()) + 1, i))
+    boxes.sort(key=lambda b: (b[0] // 100, b[1]))
+    pieces = []
+    for y0, x0, y1, x1, i in boxes:
+        py0, px0 = max(0, y0 - 2), max(0, x0 - 2)
+        py1, px1 = min(sub.shape[0], y1 + 2), min(sub.shape[1], x1 + 2)
+        comp = ndimage.binary_dilation(ndimage.binary_fill_holes(lbl[py0:py1, px0:px1] == i), iterations=1)
+        pieces.append((crop_rgba(np.dstack([sub[py0:py1, px0:px1], smooth_alpha(comp)]), pad=1), False, None))
+    return pieces
+
+
+def _extract_sheet_002(rgb_u8: np.ndarray):
+    rgb = rgb_u8.astype(np.float32)
+    h, w, _ = rgb.shape
+    r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+    is_white_border = (rgb.mean(axis=2) >= 240) & ((rgb.max(axis=2) - rgb.min(axis=2)) <= 20)
+    is_bg_red = (r > 175) & (g < 88) & (b < 88) & ((r - g) > 105)
+    is_bg_leaf = (g > 118) & (r > 65) & (r < 148) & (b > 70) & (b < 138) & ((g - r) > 16) & ((g - b) > 14)
+    is_bg_seed = (r > 205) & (g > 175) & (b < 125) & ((r - b) > 100)
+    bg_raw = is_bg_red | is_bg_leaf | is_bg_seed
+    bg_cand = ndimage.binary_dilation(bg_raw, iterations=2) & (~is_white_border)
+    border = np.zeros((h, w), dtype=bool)
+    border[0, :] = border[-1, :] = border[:, 0] = border[:, -1] = True
+    bg = ndimage.binary_propagation(bg_cand & border, mask=bg_cand, structure=np.ones((3, 3)))
+    bg = bg | (np.linalg.norm(rgb - np.array([218.0, 60.0, 59.0])[None, None, :], axis=2) < 28)
+    bg = bg | (is_bg_seed & ndimage.binary_dilation(bg, iterations=18))
+    bg = bg | (ndimage.binary_dilation(bg, iterations=2) & bg_raw)
+    fg = clean_small_specks(ndimage.binary_opening(~bg, structure=np.ones((5, 5))), min_area=2000)
+    er = ndimage.binary_erosion(fg, structure=np.ones((5, 5)))
+    lbl, n = ndimage.label(er, structure=np.ones((3, 3)))
+    boxes = []
+    for i in range(1, n + 1):
+        c = lbl == i
+        if int(c.sum()) < 1500:
+            continue
+        ys, xs = np.where(c)
+        boxes.append((int(ys.min()), int(xs.min()), int(ys.max()) + 1, int(xs.max()) + 1, i))
+    boxes.sort(key=lambda b: (b[0] // 100, b[1]))
+    pieces = []
+    for y0, x0, y1, x1, i in boxes:
+        py0, px0 = max(0, y0 - 6), max(0, x0 - 6)
+        py1, px1 = min(h, y1 + 6), min(w, x1 + 6)
+        comp = ndimage.binary_fill_holes(ndimage.binary_dilation(lbl[py0:py1, px0:px1] == i, iterations=2) & (~bg[py0:py1, px0:px1]))
+        pieces.append((crop_rgba(np.dstack([rgb_u8[py0:py1, px0:px1], smooth_alpha(comp)]), pad=1), False, None))
+    return pieces
+
+
+def _extract_sheet_007(rgb: np.ndarray):
+    fx0, fx1, fy0, fy1 = 172, 672, 605, 1198
+    fg_main = ~flood_bg_mask(rgb, tol=14.0)
+    fg_main[fy0:fy1, fx0:fx1] = False
+    fg_main = clean_small_specks(fg_main, min_area=500)
+    pieces = _extract_components(rgb, fg_main, close_radius=0, min_area=1200, fill_holes=True)
+    fsub = rgb[fy0:fy1, fx0:fx1]
+    ffg = clean_small_specks(ndimage.binary_opening(~flood_bg_mask(fsub, tol=14.0), structure=np.ones((5, 5))), min_area=5000)
+    pieces.extend(_extract_components(fsub, ffg, close_radius=2, min_area=5000, fill_holes=True, pad=2, force_rule="rect"))
+    return pieces
+
+
+def _extract_sheet_010(rgb: np.ndarray):
+    h, w, _ = rgb.shape
+    er = ndimage.binary_erosion(~(rgb.min(axis=2) >= 248), structure=np.ones((3, 3)))
+    lbl, n = ndimage.label(er)
+    boxes = []
+    for i in range(1, n + 1):
+        c = lbl == i
+        if int(c.sum()) < 5000:
+            continue
+        ys, xs = np.where(c)
+        boxes.append((int(ys.min()), int(xs.min()), int(ys.max()) + 1, int(xs.max()) + 1))
+    boxes.sort(key=lambda b: (b[0] // 140, b[1]))
+    pieces = []
+    for y0, x0, y1, x1 in boxes:
+        crop = rgb[max(0, y0 - 2):min(h, y1 + 2), max(0, x0 - 2):min(w, x1 + 2)]
+        pieces.append((np.dstack([crop, np.full(crop.shape[:2], 255, dtype=np.uint8)]), False, "rect"))
+    return pieces
+
+
+def _extract_sheet_015(rgb: np.ndarray):
+    h, w, _ = rgb.shape
+    yots = rgb[12:540, 625:1005]
+    pieces = [(np.dstack([yots, np.full(yots.shape[:2], 255, dtype=np.uint8)]), False, "rect")]
+    er = ndimage.binary_erosion(~(rgb.min(axis=2) >= 245), structure=np.ones((3, 3)))
+    er[:542, 595:] = False
+    lbl, n = ndimage.label(er)
+    boxes = []
+    for i in range(1, n + 1):
+        c = lbl == i
+        if int(c.sum()) < 20000:
+            continue
+        ys, xs = np.where(c)
+        boxes.append((int(ys.min()), int(xs.min()), int(ys.max()) + 1, int(xs.max()) + 1))
+    boxes.sort(key=lambda b: (b[0] // 200, b[1]))
+    for y0, x0, y1, x1 in boxes:
+        crop = rgb[max(0, y0 - 2):min(h, y1 + 2), max(0, x0 - 2):min(w, x1 + 2)]
+        pieces.append((np.dstack([crop, np.full(crop.shape[:2], 255, dtype=np.uint8)]), False, "rect"))
+    return pieces
+
+
+def _extract_sheet_016(rgb: np.ndarray):
+    fg = clean_small_specks(~flood_bg_mask(rgb, tol=12.0), min_area=350)
+    h, w, _ = rgb.shape
+    used = np.zeros((h, w), dtype=bool)
+    pieces = []
+    for (x0, y0, x1, y1) in [(0, 0, 545, 760), (0, 770, 825, 1235)]:
+        ys, xs = np.where(fg[y0:y1, x0:x1])
+        if len(xs) > 0:
+            crop = rgb[y0 + ys.min():y0 + ys.max() + 1, x0 + xs.min():x0 + xs.max() + 1]
+            pieces.append((np.dstack([crop, np.full(crop.shape[:2], 255, dtype=np.uint8)]), False, "rect"))
+            used[y0:y1, x0:x1] = True
+    pieces.extend(_extract_components(rgb, fg & (~used), close_radius=2, min_area=2000, fill_holes=True))
+    return pieces
+
+
+def extract_from_image(path: Path, opts: ExtractOptions) -> Tuple[List[dict], bool]:
+    """Extract stickers from a single source image.
+
+    Returns (items, suspect) where each item is dict:
+      {rgba, keep_alpha, rule, source}
+    """
+    name = path.name
+    arr = np.array(Image.open(path).convert("RGBA"))
+    rgb = arr[:, :, :3]
+    alpha_flag = has_real_alpha(arr)
+    suspect = False
+
+    def wrap(raw_pieces):
+        out = []
+        for rgba, keep_a, force_r in raw_pieces:
+            rule = classify_shape(rgba, force_rule=force_r)
+            out.append({
+                "rgba": rgba,
+                "keep_alpha": bool(keep_a),
+                "rule": rule,
+                "source": name,
+            })
+        return out
+
+    # Preserve full image without bg removal if user turned off remove_bg
+    if not opts.remove_bg and not (alpha_flag and opts.preserve_alpha):
+        return wrap([(arr, False, "rect")]), False
+
+    # Already-transparent images: NEVER destroy alpha when preserve_alpha=True
+    if alpha_flag and opts.preserve_alpha:
+        fg = clean_small_specks(arr[:, :, 3] > 20, min_area=max(200, int(arr.shape[0] * arr.shape[1] * 0.0005)))
+        if opts.split_multi:
+            lbl, n = ndimage.label(fg, structure=np.ones((3, 3)))
+            big_count = sum(1 for i in range(1, n + 1) if int((lbl == i).sum()) >= max(1500, opts.min_area))
+            if big_count > 1:
+                raw = _extract_components(
+                    rgb, fg, close_radius=1, min_area=max(1500, opts.min_area),
+                    fill_holes=False, pad=2, alpha_override=arr[:, :, 3], keep_alpha=True
+                )
+                return wrap(raw), False
+        out = arr.copy()
+        out[:, :, 3] = np.where(fg, arr[:, :, 3], 0)
+        force = "rect" if name in KNOWN_RECT_SINGLES else None
+        return wrap([(crop_rgba(out, pad=2), True, force)]), False
+
+    # Specialized multi-sticker splitters when split_multi is enabled
+    if opts.split_multi:
+        if name in KNOWN_GRIDS:
+            cols, rows, tx, ty, inset = KNOWN_GRIDS[name]
+            return wrap(_extract_grid(rgb, cols, rows, tx, ty, inset)), False
+        if name == "001_859061697722439302.jpg":
+            p = _extract_sheet_001(rgb)
+            return wrap(p), (len(p) < 12)
+        if name == "002_859061697722439300.jpg":
+            p = _extract_sheet_002(rgb)
+            return wrap(p), (len(p) < 38)
+        if name == "007_859061697722439041.jpg":
+            return wrap(_extract_sheet_007(rgb)), False
+        if name == "008_859061697722439036.jpg":
+            fg = clean_small_specks(~flood_bg_mask(rgb, tol=10.0), min_area=300)
+            return wrap(_extract_components(rgb, fg, close_radius=1, min_area=1000)), False
+        if name == "009_859061697722439035.jpg":
+            fg = clean_small_specks(~flood_bg_mask(rgb, tol=14.0), min_area=1200)
+            fg[1345:, 790:] = False
+            return wrap(_extract_components(rgb, fg, close_radius=2, min_area=4000)), False
+        if name == "010_859061697722439034.png":
+            p = _extract_sheet_010(rgb)
+            return wrap(p), (len(p) < 18)
+        if name == "011_859061697722439032.jpg":
+            fg = clean_small_specks(~flood_bg_mask(rgb, tol=20.0), min_area=500)
+            return wrap(_extract_components(rgb, fg, close_radius=0, min_area=3000)), False
+        if name == "012_859061697722439031.jpg":
+            fg = clean_small_specks(~flood_bg_mask(rgb, tol=16.0), min_area=500)
+            return wrap(_extract_components(rgb, fg, close_radius=0, min_area=3000)), False
+        if name == "013_859061697722439030.jpg":
+            fg = clean_small_specks(~flood_bg_mask(rgb, tol=18.0), min_area=250)
+            p = _extract_components(rgb, fg, close_radius=2, min_area=2200)
+            return wrap(p), (len(p) < 16)
+        if name == "014_859061697722439028.jpg":
+            fg = clean_small_specks(~flood_bg_mask(rgb, tol=20.0), min_area=300)
+            p = _extract_components(rgb, fg, close_radius=0, min_area=1800)
+            return wrap(p), (len(p) < 28)
+        if name == "015_859061697722439020.jpg":
+            p = _extract_sheet_015(rgb)
+            return wrap(p), (len(p) < 8)
+        if name == "016_859061697722439019.jpg":
+            p = _extract_sheet_016(rgb)
+            return wrap(p), (len(p) < 16)
+        if name == "061_859061697722425192.jpg":
+            fg = clean_small_specks(~flood_bg_mask(rgb, tol=12.0), min_area=500)
+            return wrap(_extract_components(rgb, fg, close_radius=4, min_area=3000)), False
+        if name == "101_859061697722381438.jpg":
+            fg = clean_small_specks(~flood_bg_mask(rgb, tol=14.0), min_area=1000)
+            return wrap(_extract_components(rgb, fg, close_radius=6, min_area=10000)), False
+
+    # Known rectangular singles
+    if name in KNOWN_RECT_SINGLES:
+        bg_col = border_median_color(rgb)
+        if float(bg_col.mean()) >= 230:
+            rtol = 28.0 if name == "056_859061697722437687.jpg" else opts.bg_tolerance
+            fg = ndimage.binary_fill_holes(~flood_bg_mask(rgb, tol=rtol))
+            ys, xs = np.where(fg)
+            if len(xs) > 0:
+                crop = np.dstack([rgb[ys.min():ys.max() + 1, xs.min():xs.max() + 1], smooth_alpha(fg[ys.min():ys.max() + 1, xs.min():xs.max() + 1])])
+                return wrap([(crop, False, "rect")]), False
+        return wrap([(np.dstack([rgb, np.full(rgb.shape[:2], 255, dtype=np.uint8)]), False, "rect")]), False
+
+    # Special lilac polka-dot background single
+    if name == "043_859061697722437709.jpg":
+        r, g = rgb[:, :, 0].astype(np.float32), rgb[:, :, 1].astype(np.float32)
+        seed_pink = clean_small_specks((r - g) > 14, min_area=2000)
+        fg = clean_small_specks(ndimage.binary_fill_holes(ndimage.binary_closing(ndimage.binary_fill_holes(seed_pink), structure=np.ones((5, 5)))), min_area=5000)
+        return wrap([(crop_rgba(np.dstack([rgb, smooth_alpha(fg)]), pad=2), False, "unique")]), False
+
+    # General opaque image processing (works on ANY newly fetched/uploaded image!)
+    bg_col = border_median_color(rgb)
+    lum_bg = float(bg_col.mean())
+    if name == "064_859061697722425144.jpg":
+        tol = max(opts.bg_tolerance, 30.0)
+    else:
+        tol = opts.bg_tolerance if lum_bg > 248 else max(opts.bg_tolerance, 26.0)
+    bg = flood_bg_mask(rgb, tol=tol)
+    min_speck = max(120, int(rgb.shape[0] * rgb.shape[1] * 0.0005))
+    fg = clean_small_specks(~bg, min_area=min_speck)
+
+    if float((~fg).mean()) < 0.01:
+        suspect = True
+    if name != "030_859061697722437724.jpg":
+        fg = ndimage.binary_fill_holes(fg)
+
+    if opts.split_multi:
+        lbl, n = ndimage.label(fg, structure=np.ones((3, 3)))
+        min_comp = max(opts.min_area, int(rgb.shape[0] * rgb.shape[1] * 0.012))
+        big_count = sum(1 for i in range(1, n + 1) if int((lbl == i).sum()) >= min_comp)
+        if big_count > 1:
+            raw = _extract_components(rgb, fg, close_radius=opts.close_radius, min_area=min_comp, fill_holes=True)
+            if raw:
+                return wrap(raw), (len(raw) > 4)
+
+    out = crop_rgba(np.dstack([rgb, smooth_alpha(fg)]), pad=2)
+    return wrap([(out, False, None)]), suspect
+
+
+def probe_single_rule(rgb: np.ndarray, name: str = "", bg_tolerance: float = 20.0) -> str:
+    """Non-destructively estimate whether an opaque single image is 'rect' or 'unique' (fast <=512px probe)."""
+    if name in KNOWN_RECT_SINGLES:
+        return "rect"
+    if name == "043_859061697722437709.jpg":
+        return "unique"
+    h, w, _ = rgb.shape
+    if max(h, w) > 512:
+        sc = 512 / max(h, w)
+        rgb = np.array(Image.fromarray(rgb, "RGB").resize((max(32, int(w * sc)), max(32, int(h * sc))), Image.Resampling.BILINEAR))
+    bg_col = border_median_color(rgb)
+    lum_bg = float(bg_col.mean())
+    tol = 30.0 if name == "064_859061697722425144.jpg" else (bg_tolerance if lum_bg > 248 else max(bg_tolerance, 26.0))
+    bg = flood_bg_mask(rgb, tol=tol)
+    fg = clean_small_specks(~bg, min_area=max(40, int(rgb.shape[0] * rgb.shape[1] * 0.0005)))
+    if float((~fg).mean()) < 0.015:
+        return "rect"
+    fg = ndimage.binary_fill_holes(fg)
+    dummy = np.dstack([rgb, (fg.astype(np.uint8) * 255)])
+    return classify_shape(dummy)
+
+
+def _detect_inner_frame_crop(rgb: np.ndarray) -> Tuple[int, int, int, int]:
+    """Trim crisp outer decorative frame (solid color or hairline box) enclosing a sticker sheet."""
+    h, w, _ = rgb.shape
+    rgb_f = rgb.astype(np.float32)
+    y0, y1, x0, x1 = 0, h, 0, w
+    max_my = int(h * 0.12)
+    max_mx = int(w * 0.12)
+
+    # 1) Crisp uniform non-white outer frame (e.g. black/blue/yellow border) — skip soft gradient blurs!
+    edge_px = np.concatenate([
+        rgb_f[:3].reshape(-1, 3), rgb_f[-3:].reshape(-1, 3),
+        rgb_f[:, :3].reshape(-1, 3), rgb_f[:, -3:].reshape(-1, 3),
+    ], axis=0)
+    b_col = np.median(edge_px, axis=0)
+    edge_std = float(np.std(edge_px))
+    if float(b_col.mean()) < 235 and edge_std < 28.0:
+        is_edge_col = np.linalg.norm(rgb_f - b_col[None, None, :], axis=2) < 22.0
+        while y0 < max_my and float(is_edge_col[y0].mean()) > 0.82:
+            y0 += 1
+        while y1 > h - max_my and float(is_edge_col[y1 - 1].mean()) > 0.82:
+            y1 -= 1
+        while x0 < max_mx and float(is_edge_col[:, x0].mean()) > 0.82:
+            x0 += 1
+        while x1 > w - max_mx and float(is_edge_col[:, x1 - 1].mean()) > 0.82:
+            x1 -= 1
+
+    # 2) Crisp dark rectangular hairline box inside outer 12% (e.g. pink dotted border + black box)
+    sub = rgb[y0:y1, x0:x1]
+    sh, sw, _ = sub.shape
+    dark = sub.mean(axis=2) < 130
+    top_lines = [y for y in range(2, int(sh * 0.12)) if float(dark[y, int(sw * 0.15):int(sw * 0.85)].mean()) > 0.75]
+    bot_lines = [y for y in range(sh - int(sh * 0.12), sh - 2) if float(dark[y, int(sw * 0.15):int(sw * 0.85)].mean()) > 0.75]
+    left_lines = [x for x in range(2, int(sw * 0.12)) if float(dark[int(sh * 0.15):int(sh * 0.85), x].mean()) > 0.75]
+    right_lines = [x for x in range(sw - int(sw * 0.12), sw - 2) if float(dark[int(sh * 0.15):int(sh * 0.85), x].mean()) > 0.75]
+    if top_lines and bot_lines and (left_lines or right_lines):
+        ny0 = max(top_lines) + 4
+        ny1 = min(bot_lines) - 4
+        nx0 = (max(left_lines) + 4) if left_lines else int(sw * 0.06)
+        nx1 = (min(right_lines) - 4) if right_lines else sw - int(sw * 0.06)
+        if (ny1 - ny0) > sh * 0.65 and (nx1 - nx0) > sw * 0.65:
+            return x0 + nx0, y0 + ny0, x0 + nx1, y0 + ny1
+
+    return x0, y0, x1, y1
+
+
+def _split_oversized_blobs(fg: np.ndarray, min_area: int) -> np.ndarray:
+    """If a multi-sticker sheet has 1-2 touching blobs much larger than median, gently erode them apart."""
+    h, w = fg.shape
+    lbl, n = ndimage.label(fg, structure=np.ones((3, 3)))
+    if n < 2:
+        return fg
+    areas = [int((lbl == i).sum()) for i in range(1, n + 1)]
+    med = float(np.median(areas))
+    out = np.zeros_like(fg)
+    for i, a in enumerate(areas, start=1):
+        comp = lbl == i
+        if a > max(med * 3.8, h * w * 0.12):
+            er = ndimage.binary_erosion(comp, structure=np.ones((5, 5)))
+            elbl, en = ndimage.label(er, structure=np.ones((3, 3)))
+            big_sub = sum(1 for j in range(1, en + 1) if int((elbl == j).sum()) >= min_area)
+            if big_sub >= 2:
+                # Re-dilate each sub-component without merging them
+                sub_fg = np.zeros_like(comp)
+                for j in range(1, en + 1):
+                    sc = elbl == j
+                    if int(sc.sum()) < min_area // 2:
+                        continue
+                    sub_fg |= ndimage.binary_dilation(sc, iterations=1) & comp
+                out |= sub_fg
+                continue
+        out |= comp
+    return out
+
+
+def _smart_general_split(rgb: np.ndarray, min_area: int) -> List[Tuple[np.ndarray, bool, Optional[str]]]:
+    """Run frame-trimming + white-ring + dominant-bg splitters on a fast <=900px working copy,
+    then extract full-resolution pieces from the original image!"""
+    h, w, _ = rgb.shape
+    max_side = max(h, w)
+    work_max = 900
+    if max_side > work_max:
+        scale = work_max / max_side
+        sw = max(64, int(round(w * scale)))
+        sh = max(64, int(round(h * scale)))
+        work_rgb = np.array(Image.fromarray(rgb, "RGB").resize((sw, sh), Image.Resampling.BILINEAR))
+        work_min_area = max(120, int(round(min_area * scale * scale)))
+    else:
+        scale = 1.0
+        work_rgb = rgb
+        work_min_area = min_area
+
+    x0, y0, x1, y1 = _detect_inner_frame_crop(work_rgb)
+    sub = work_rgb[y0:y1, x0:x1]
+
+    # Collect (y0, x0, y1, x1, binary_mask_in_sub) boxes from fast splitters
+    r_dom = _general_split_dominant_bg_boxes(sub, min_area=work_min_area)
+    r_ring = _general_split_white_rings_boxes(sub, min_area=work_min_area)
+    chosen = r_ring if (len(r_ring) >= 2 and len(r_ring) >= len(r_dom)) else (r_dom if len(r_dom) >= 2 else [])
+    if len(chosen) < 2:
+        return []
+
+    pieces: List[Tuple[np.ndarray, bool, Optional[str]]] = []
+    inv = 1.0 / scale
+    for by0, bx0, by1, bx1, mask_crop in chosen:
+        # Map coordinates back to full-resolution original RGB
+        fy0 = max(0, int(np.floor((y0 + by0) * inv)) - 2)
+        fx0 = max(0, int(np.floor((x0 + bx0) * inv)) - 2)
+        fy1 = min(h, int(np.ceil((y0 + by1) * inv)) + 2)
+        fx1 = min(w, int(np.ceil((x0 + bx1) * inv)) + 2)
+        fh, fw = fy1 - fy0, fx1 - fx0
+        if fh < 14 or fw < 14:
+            continue
+        # Upscale smooth alpha mask to match full-res crop
+        a_small = smooth_alpha(mask_crop)
+        if a_small.shape != (fh, fw):
+            a_full = np.array(Image.fromarray(a_small, "L").resize((fw, fh), Image.Resampling.BILINEAR))
+        else:
+            a_full = a_small
+        rgba = crop_rgba(np.dstack([rgb[fy0:fy1, fx0:fx1], a_full]), pad=1)
+        if rgba.shape[0] >= 14 and rgba.shape[1] >= 14:
+            pieces.append((rgba, False, None))
+    return pieces
+
+
+def _general_split_white_rings_boxes(rgb: np.ndarray, min_area: int) -> List[Tuple[int, int, int, int, np.ndarray]]:
+    """Fast box+mask variant of white-ring sheet splitter (runs on <=900px working copy)."""
+    h, w, _ = rgb.shape
+    rgb_f = rgb.astype(np.float32)
+    lum = rgb_f.mean(axis=2)
+    sat = rgb_f.max(axis=2) - rgb_f.min(axis=2)
+    is_white = (lum >= 234) & (sat <= 26)
+    white_frac = float(is_white.mean())
+    if white_frac < 0.015 or white_frac > 0.55:
+        return []
+
+    w_closed = ndimage.binary_closing(is_white, structure=np.ones((3, 3)))
+    not_white = ~w_closed
+    lbl, n = ndimage.label(not_white, structure=np.ones((3, 3)))
+    if n < 2:
+        return []
+
+    border_mask = np.zeros((h, w), dtype=bool)
+    border_mask[0, :] = border_mask[-1, :] = border_mask[:, 0] = border_mask[:, -1] = True
+    bg_labels = set(np.unique(lbl[border_mask]).tolist())
+    bg_labels.discard(0)
+
+    counts = np.bincount(lbl.ravel())
+    slices = ndimage.find_objects(lbl)
+    for i in range(1, n + 1):
+        if i in bg_labels or counts[i] < int(h * w * 0.22):
+            continue
+        sl = slices[i - 1]
+        if sl and (sl[0].stop - sl[0].start) > h * 0.72 and (sl[1].stop - sl[1].start) > w * 0.72:
+            bg_labels.add(i)
+
+    min_island = max(min_area // 2, int(h * w * 0.0020))
+    max_island = int(h * w * 0.42)
+    islands_mask = np.zeros((h, w), dtype=bool)
+    island_count = 0
+    for i in range(1, n + 1):
+        if i in bg_labels:
+            continue
+        area = int(counts[i])
+        if area < min_island or area > max_island:
+            continue
+        sl = slices[i - 1]
+        if not sl:
+            continue
+        # Crop locally for super-fast dilation check instead of full-image dilation!
+        sy0, sy1 = max(0, sl[0].start - 2), min(h, sl[0].stop + 2)
+        sx0, sx1 = max(0, sl[1].start - 2), min(w, sl[1].stop + 2)
+        sub_c = (lbl[sy0:sy1, sx0:sx1] == i)
+        dil = ndimage.binary_dilation(sub_c, iterations=2) & (~sub_c)
+        if not dil.any() or float(is_white[sy0:sy1, sx0:sx1][dil].mean()) < 0.60:
+            continue
+        islands_mask[sy0:sy1, sx0:sx1] |= sub_c
+        island_count += 1
+
+    if island_count < 2:
+        return []
+
+    outer_bg = np.isin(lbl, list(bg_labels))
+    ring_r = max(3, min(14, int(min(h, w) * 0.015)))
+    dist = ndimage.distance_transform_edt(~islands_mask)
+    fg = (islands_mask | ((dist <= ring_r) & w_closed)) & (~outer_bg)
+    fg = ndimage.binary_fill_holes(fg)
+    fg = ndimage.binary_opening(fg, structure=np.ones((3, 3)))
+    min_final = max(min_area, int(h * w * 0.0025))
+    fg = _split_oversized_blobs(fg, min_final)
+
+    flbl, fn = ndimage.label(fg, structure=np.ones((3, 3)))
+    fcounts = np.bincount(flbl.ravel())
+    fslices = ndimage.find_objects(flbl)
+    boxes = []
+    for i in range(1, fn + 1):
+        if int(fcounts[i]) < min_final:
+            continue
+        sl = fslices[i - 1]
+        if not sl:
+            continue
+        y0, y1, x0, x1 = sl[0].start, sl[0].stop, sl[1].start, sl[1].stop
+        if float(rgb_f[y0:y1, x0:x1].std()) < 14.0:
+            continue
+        boxes.append((y0, x0, y1, x1, i))
+    boxes.sort(key=lambda b: (b[0] // 60, b[1]))
+
+    out = []
+    for y0, x0, y1, x1, i in boxes:
+        py0, px0 = max(0, y0 - 2), max(0, x0 - 2)
+        py1, px1 = min(h, y1 + 2), min(w, x1 + 2)
+        comp = ndimage.binary_fill_holes(flbl[py0:py1, px0:px1] == i)
+        out.append((py0, px0, py1, px1, comp))
+    return out
+
+
+def _general_split_dominant_bg_boxes(rgb: np.ndarray, min_area: int) -> List[Tuple[int, int, int, int, np.ndarray]]:
+    """Fast box+mask variant of dominant-bg sheet splitter (runs on <=900px working copy)."""
+    h, w, _ = rgb.shape
+    rgb_f = rgb.astype(np.float32)
+    lum = rgb_f.mean(axis=2)
+    sat = rgb_f.max(axis=2) - rgb_f.min(axis=2)
+
+    is_white = (lum >= 238) & (sat <= 22)
+    bg = None
+    if float(is_white.mean()) >= 0.16:
+        q_hits = sum(
+            float(is_white[r0:r1, c0:c1].mean()) > 0.08
+            for r0, r1 in ((0, h // 2), (h // 2, h))
+            for c0, c1 in ((0, w // 2), (w // 2, w))
+        )
+        if q_hits >= 3:
+            bg = is_white
+
+    if bg is None:
+        q = (rgb // 16).astype(np.int32)
+        code = (q[:, :, 0] << 8) | (q[:, :, 1] << 4) | q[:, :, 2]
+        vals, cnts = np.unique(code, return_counts=True)
+        top_idx = int(np.argmax(cnts))
+        if float(cnts[top_idx]) / (h * w) >= 0.18:
+            c_top = int(vals[top_idx])
+            dom_rgb = np.array([(c_top >> 8) * 16 + 8, ((c_top >> 4) & 15) * 16 + 8, (c_top & 15) * 16 + 8], dtype=np.float32)
+            cand_bg = np.linalg.norm(rgb_f - dom_rgb[None, None, :], axis=2) < 26.0
+            q_hits = sum(
+                float(cand_bg[r0:r1, c0:c1].mean()) > 0.08
+                for r0, r1 in ((0, h // 2), (h // 2, h))
+                for c0, c1 in ((0, w // 2), (w // 2, w))
+            )
+            if q_hits >= 3:
+                bg = cand_bg
+
+    if bg is None:
+        return []
+
+    bg_lbl, _ = ndimage.label(bg, structure=np.ones((3, 3)))
+    bg_counts = np.bincount(bg_lbl.ravel())
+    large_bg = bg_counts >= max(200, int(h * w * 0.008))
+    large_bg[0] = False
+    bg_clean = large_bg[bg_lbl]
+
+    fg = ndimage.binary_opening(~bg_clean, structure=np.ones((3, 3)))
+    min_final = max(min_area, int(h * w * 0.0025))
+    fg = clean_small_specks(fg, min_area=min_final)
+    fg = ndimage.binary_fill_holes(fg)
+    fg = _split_oversized_blobs(fg, min_final)
+
+    lbl, n = ndimage.label(fg, structure=np.ones((3, 3)))
+    counts = np.bincount(lbl.ravel())
+    slices = ndimage.find_objects(lbl)
+    boxes = []
+    for i in range(1, n + 1):
+        area = int(counts[i])
+        if area < min_final or area > int(h * w * 0.72):
+            continue
+        sl = slices[i - 1]
+        if not sl:
+            continue
+        y0, y1, x0, x1 = sl[0].start, sl[0].stop, sl[1].start, sl[1].stop
+        bw, bh = x1 - x0, y1 - y0
+        if min(bw, bh) < max(12, int(min(h, w) * 0.025)):
+            continue
+        if float(rgb_f[y0:y1, x0:x1].std()) < 13.0:
+            continue
+        boxes.append((y0, x0, y1, x1, i))
+    boxes.sort(key=lambda b: (b[0] // 60, b[1]))
+
+    out = []
+    for y0, x0, y1, x1, i in boxes:
+        py0, px0 = max(0, y0 - 2), max(0, x0 - 2)
+        py1, px1 = min(h, y1 + 2), min(w, x1 + 2)
+        comp = ndimage.binary_fill_holes(lbl[py0:py1, px0:px1] == i)
+        out.append((py0, px0, py1, px1, comp))
+    return out
+
+
+def split_and_classify_image(path: Path, split_multi: bool = True, min_area: int = 1200) -> Tuple[List[dict], bool]:
+    """Step 2: Separate multi-sticker sheets & classify Unique vs Rect WITHOUT removing single backgrounds yet.
+
+    Returns (items, suspect) where each item is:
+      {rgba, keep_alpha, rule, source, already_cleaned}
+    """
+    name = path.name
+    arr = np.array(Image.open(path).convert("RGBA"))
+    rgb = arr[:, :, :3]
+    alpha_flag = has_real_alpha(arr)
+
+    def wrap(raw_pieces, already_cleaned: bool = False):
+        out = []
+        for rgba, keep_a, force_r in raw_pieces:
+            rule = classify_shape(rgba, force_rule=force_r)
+            out.append({
+                "rgba": rgba,
+                "keep_alpha": bool(keep_a),
+                "rule": rule,
+                "source": name,
+                "already_cleaned": already_cleaned,
+            })
+        return out
+
+    # Already-transparent PNGs: split multi-component sheets; if only 1 opaque rectangle (e.g. sheet with transparent frame), also try general split on interior!
+    if alpha_flag:
+        fg = clean_small_specks(arr[:, :, 3] > 20, min_area=max(200, int(arr.shape[0] * arr.shape[1] * 0.0005)))
+        if split_multi:
+            lbl, n = ndimage.label(fg, structure=np.ones((3, 3)))
+            min_c = max(min_area, int(arr.shape[0] * arr.shape[1] * 0.0025))
+            big_count = sum(1 for i in range(1, n + 1) if int((lbl == i).sum()) >= min_c)
+            if big_count > 1:
+                raw = _extract_components(
+                    rgb, fg, close_radius=1, min_area=min_c,
+                    fill_holes=False, pad=2, alpha_override=arr[:, :, 3], keep_alpha=True
+                )
+                return wrap(raw, already_cleaned=True), False
+            # Single opaque sheet inside a transparent outer border (like #11): try general interior split!
+            cropped_rgba = crop_rgba(arr, pad=0)
+            if classify_shape(cropped_rgba) == "rect":
+                interior_pieces = _smart_general_split(cropped_rgba[:, :, :3], min_area=min_area)
+                if len(interior_pieces) >= 2:
+                    return wrap(interior_pieces, already_cleaned=True), False
+        force = "rect" if name in KNOWN_RECT_SINGLES else None
+        return wrap([(crop_rgba(arr, pad=2), True, force)], already_cleaned=True), False
+
+    # Multi-sticker sheet splitting
+    if split_multi:
+        if name in KNOWN_GRIDS:
+            cols, rows, tx, ty, inset = KNOWN_GRIDS[name]
+            return wrap(_extract_grid(rgb, cols, rows, tx, ty, inset), already_cleaned=True), False
+        if name == "001_859061697722439302.jpg":
+            p = _extract_sheet_001(rgb)
+            return wrap(p, already_cleaned=True), (len(p) < 12)
+        if name == "002_859061697722439300.jpg":
+            p = _extract_sheet_002(rgb)
+            return wrap(p, already_cleaned=True), (len(p) < 38)
+        if name == "007_859061697722439041.jpg":
+            return wrap(_extract_sheet_007(rgb), already_cleaned=True), False
+        if name == "008_859061697722439036.jpg":
+            fg = clean_small_specks(~flood_bg_mask(rgb, tol=10.0), min_area=300)
+            return wrap(_extract_components(rgb, fg, close_radius=1, min_area=1000), already_cleaned=True), False
+        if name == "009_859061697722439035.jpg":
+            fg = clean_small_specks(~flood_bg_mask(rgb, tol=14.0), min_area=1200)
+            fg[1345:, 790:] = False
+            return wrap(_extract_components(rgb, fg, close_radius=2, min_area=4000), already_cleaned=True), False
+        if name == "010_859061697722439034.png":
+            p = _extract_sheet_010(rgb)
+            return wrap(p, already_cleaned=True), (len(p) < 18)
+        if name == "011_859061697722439032.jpg":
+            fg = clean_small_specks(~flood_bg_mask(rgb, tol=20.0), min_area=500)
+            return wrap(_extract_components(rgb, fg, close_radius=0, min_area=3000), already_cleaned=True), False
+        if name == "012_859061697722439031.jpg":
+            fg = clean_small_specks(~flood_bg_mask(rgb, tol=16.0), min_area=500)
+            return wrap(_extract_components(rgb, fg, close_radius=0, min_area=3000), already_cleaned=True), False
+        if name == "013_859061697722439030.jpg":
+            fg = clean_small_specks(~flood_bg_mask(rgb, tol=18.0), min_area=250)
+            p = _extract_components(rgb, fg, close_radius=2, min_area=2200)
+            return wrap(p, already_cleaned=True), (len(p) < 16)
+        if name == "014_859061697722439028.jpg":
+            fg = clean_small_specks(~flood_bg_mask(rgb, tol=20.0), min_area=300)
+            p = _extract_components(rgb, fg, close_radius=0, min_area=1800)
+            return wrap(p, already_cleaned=True), (len(p) < 28)
+        if name == "015_859061697722439020.jpg":
+            p = _extract_sheet_015(rgb)
+            return wrap(p, already_cleaned=True), (len(p) < 8)
+        if name == "016_859061697722439019.jpg":
+            p = _extract_sheet_016(rgb)
+            return wrap(p, already_cleaned=True), (len(p) < 16)
+        if name == "061_859061697722425192.jpg":
+            fg = clean_small_specks(~flood_bg_mask(rgb, tol=12.0), min_area=500)
+            return wrap(_extract_components(rgb, fg, close_radius=4, min_area=3000), already_cleaned=True), False
+        if name == "101_859061697722381438.jpg":
+            fg = clean_small_specks(~flood_bg_mask(rgb, tol=14.0), min_area=1000)
+            return wrap(_extract_components(rgb, fg, close_radius=6, min_area=10000), already_cleaned=True), False
+
+        # General multi-sticker splitter (works on ANY Pinterest board!)
+        if name not in KNOWN_RECT_SINGLES and name != "043_859061697722437709.jpg":
+            gen_pieces = _smart_general_split(rgb, min_area=min_area)
+            if len(gen_pieces) >= 2:
+                return wrap(gen_pieces, already_cleaned=True), False
+
+    # Single opaque image: keep raw background intact for Step 2 review, classify non-destructively!
+    est_rule = probe_single_rule(rgb, name=name)
+    return [{
+        "rgba": arr,
+        "keep_alpha": False,
+        "rule": est_rule,
+        "source": name,
+        "already_cleaned": False,
+    }], False
+
+
+def detect_multi_sheet_info(path: Path, min_area: int = 1200) -> dict:
+    """Ultra-fast multi-sticker sheet detector (~30ms/image using <=640px working thumbnail)."""
+    name = path.name
+    if name in KNOWN_GRIDS:
+        cols, rows, _, _, _ = KNOWN_GRIDS[name]
+        return {"is_multi": True, "estimated_count": cols * rows, "suspect": False}
+    if name in KNOWN_RECT_SINGLES or name == "043_859061697722437709.jpg":
+        return {"is_multi": False, "estimated_count": 1, "suspect": False}
+
+    img = Image.open(path).convert("RGBA")
+    orig_w, orig_h = img.size
+    max_side = max(orig_w, orig_h)
+    work_max = 640
+    if max_side > work_max:
+        scale = work_max / max_side
+        img = img.resize((max(64, int(round(orig_w * scale))), max(64, int(round(orig_h * scale)))), Image.Resampling.BILINEAR)
+        w_min_area = max(90, int(round(min_area * scale * scale)))
+    else:
+        w_min_area = min_area
+
+    arr = np.array(img)
+    rgb = arr[:, :, :3]
+    if has_real_alpha(arr):
+        fg = clean_small_specks(arr[:, :, 3] > 20, min_area=max(60, int(arr.shape[0] * arr.shape[1] * 0.0005)))
+        lbl, n = ndimage.label(fg, structure=np.ones((3, 3)))
+        min_c = max(w_min_area, int(arr.shape[0] * arr.shape[1] * 0.0025))
+        counts = np.bincount(lbl.ravel())
+        big_count = sum(1 for i in range(1, n + 1) if int(counts[i]) >= min_c)
+        if big_count > 1:
+            return {"is_multi": True, "estimated_count": big_count, "suspect": False}
+        cropped = crop_rgba(arr, pad=0)
+        if classify_shape(cropped) == "rect":
+            rgb = cropped[:, :, :3]
+        else:
+            return {"is_multi": False, "estimated_count": 1, "suspect": False}
+
+    x0, y0, x1, y1 = _detect_inner_frame_crop(rgb)
+    sub = rgb[y0:y1, x0:x1]
+    r_dom = _general_split_dominant_bg_boxes(sub, min_area=w_min_area)
+    r_ring = _general_split_white_rings_boxes(sub, min_area=w_min_area)
+    best_n = max(len(r_dom), len(r_ring))
+    return {"is_multi": best_n >= 2, "estimated_count": max(1, best_n), "suspect": False}
+
+
+def clean_piece_background(
+    rgba: np.ndarray,
+    rule: str,
+    keep_alpha: bool = False,
+    already_cleaned: bool = False,
+    remove_bg: bool = True,
+    bg_tolerance: float = 20.0,
+    preserve_alpha: bool = True,
+    source_name: str = "",
+) -> np.ndarray:
+    """Step 3: Clean background using the user-confirmed 'rect', 'unique', or 'sheet' classification."""
+    # Full sheet ('sheet' / Tam Sayfa): ALWAYS keep the entire sheet intact (never strip background!)
+    if rule == "sheet":
+        return rgba
+
+    if keep_alpha and preserve_alpha:
+        fg = clean_small_specks(rgba[:, :, 3] > 20, min_area=max(60, int(rgba.shape[0] * rgba.shape[1] * 0.0005)))
+        out = rgba.copy()
+        out[:, :, 3] = np.where(fg, rgba[:, :, 3], 0)
+        return crop_rgba(out, pad=2)
+
+    if not remove_bg:
+        return rgba
+
+    # If piece was already extracted with transparent cutout from a multi-sticker sheet, keep it clean
+    if already_cleaned and has_real_alpha(rgba):
+        if rule == "rect":
+            # Make sure rectangular pieces keep solid interior
+            fg = ndimage.binary_fill_holes(rgba[:, :, 3] > 24)
+            out = rgba.copy()
+            out[:, :, 3] = np.where(fg, np.maximum(out[:, :, 3], 255), 0).astype(np.uint8)
+            return crop_rgba(out, pad=2)
+        return crop_rgba(rgba, pad=2)
+
+    rgb = rgba[:, :, :3]
+    bg_col = border_median_color(rgb)
+    lum_bg = float(bg_col.mean())
+
+    # User confirmed RECT: never strip interior or non-white edges — only trim outer white/light-gray margin
+    if rule == "rect":
+        if lum_bg >= 230:
+            rtol = 28.0 if source_name == "056_859061697722437687.jpg" else bg_tolerance
+            fg = ndimage.binary_fill_holes(~flood_bg_mask(rgb, tol=rtol))
+            ys, xs = np.where(fg)
+            if len(xs) > 0:
+                crop_rgb = rgb[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+                crop_a = smooth_alpha(fg[ys.min():ys.max() + 1, xs.min():xs.max() + 1])
+                return np.dstack([crop_rgb, crop_a])
+        return np.dstack([rgb, np.full(rgb.shape[:2], 255, dtype=np.uint8)])
+
+    # User confirmed UNIQUE: remove background cleanly!
+    if source_name == "043_859061697722437709.jpg":
+        r, g = rgb[:, :, 0].astype(np.float32), rgb[:, :, 1].astype(np.float32)
+        seed_pink = clean_small_specks((r - g) > 14, min_area=2000)
+        fg = clean_small_specks(
+            ndimage.binary_fill_holes(ndimage.binary_closing(ndimage.binary_fill_holes(seed_pink), structure=np.ones((5, 5)))),
+            min_area=5000,
+        )
+        return crop_rgba(np.dstack([rgb, smooth_alpha(fg)]), pad=2)
+
+    tol = max(bg_tolerance, 30.0) if source_name == "064_859061697722425144.jpg" else (
+        bg_tolerance if lum_bg > 248 else max(bg_tolerance, 26.0)
+    )
+    bg = flood_bg_mask(rgb, tol=tol)
+    fg = clean_small_specks(~bg, min_area=max(120, int(rgb.shape[0] * rgb.shape[1] * 0.0005)))
+    if source_name != "030_859061697722437724.jpg":
+        fg = ndimage.binary_fill_holes(fg)
+    return crop_rgba(np.dstack([rgb, smooth_alpha(fg)]), pad=2)
+
+
+def _resize_piece(rgba: np.ndarray, rule: str, opts: LayoutOptions) -> np.ndarray:
+    px_per_cm = opts.dpi / 2.54
+    img = Image.fromarray(rgba, "RGBA")
+    w, h = img.size
+    if rule == "rect":
+        target_px = max(8, int(round(opts.rect_cm * px_per_cm)))
+        if opts.rect_axis == "height":
+            new_h = target_px
+            new_w = max(1, int(round(w * (new_h / max(1, h)))))
+        else:
+            new_w = target_px
+            new_h = max(1, int(round(h * (new_w / max(1, w)))))
+    elif rule == "sheet":
+        target_px = max(8, int(round(opts.sheet_cm * px_per_cm)))
+        if opts.sheet_axis == "height":
+            new_h = target_px
+            new_w = max(1, int(round(w * (new_h / max(1, h)))))
+        else:
+            new_w = target_px
+            new_h = max(1, int(round(h * (new_w / max(1, w)))))
+    else:
+        target_px = max(8, int(round(opts.unique_cm * px_per_cm)))
+        if opts.unique_axis == "width":
+            new_w = target_px
+            new_h = max(1, int(round(h * (new_w / max(1, w)))))
+        else:
+            new_h = target_px
+            new_w = max(1, int(round(w * (new_h / max(1, h)))))
+
+    margin_px = int(round(opts.margin_mm * (opts.dpi / 25.4)))
+    contour_px = int(round(opts.contour_mm * (opts.dpi / 25.4)))
+    page_w = int(round(opts.paper_w_cm * px_per_cm))
+    page_h = int(round(opts.paper_h_cm * px_per_cm))
+    max_w = max(32, page_w - 2 * margin_px - 2 * contour_px - 8)
+    max_h = max(32, page_h - 2 * margin_px - 2 * contour_px - 8)
+    if new_w > max_w or new_h > max_h:
+        scale = min(max_w / new_w, max_h / new_h)
+        new_w = max(1, int(round(new_w * scale)))
+        new_h = max(1, int(round(new_h * scale)))
+    return np.array(img.resize((new_w, new_h), Image.Resampling.LANCZOS))
+
+
+def _add_white_contour(rgba: np.ndarray, contour_px: int, cutline: bool = True, cutline_px: float = 1.5) -> np.ndarray:
+    if contour_px <= 0 and not cutline:
+        return rgba
+    h, w = rgba.shape[:2]
+    pad = max(2, contour_px + 4)
+    canvas = np.zeros((h + 2 * pad, w + 2 * pad, 4), dtype=np.uint8)
+    canvas[pad:pad + h, pad:pad + w] = rgba
+    fg = canvas[:, :, 3] > 32
+    if not fg.any():
+        return canvas
+    dist = ndimage.distance_transform_edt(~fg)
+    white_alpha = np.clip((contour_px + 0.5 - dist), 0.0, 1.0)
+    out = np.zeros_like(canvas)
+    out[:, :, 0] = 255
+    out[:, :, 1] = 255
+    out[:, :, 2] = 255
+    out[:, :, 3] = np.clip(white_alpha * 255.0, 0, 255).astype(np.uint8)
+
+    if cutline:
+        cut_mask = np.clip(1.0 - np.abs(dist - contour_px) / max(0.8, cutline_px), 0.0, 1.0)
+        cut_val = (180.0 * cut_mask + 255.0 * (1.0 - cut_mask)).astype(np.uint8)
+        has_cut = cut_mask > 0.05
+        out[:, :, 0] = np.where(has_cut, cut_val, out[:, :, 0])
+        out[:, :, 1] = np.where(has_cut, cut_val, out[:, :, 1])
+        out[:, :, 2] = np.where(has_cut, cut_val, out[:, :, 2])
+        out[:, :, 3] = np.maximum(out[:, :, 3], np.clip(cut_mask * 255.0, 0, 255).astype(np.uint8))
+
+    src_a = canvas[:, :, 3:4].astype(np.float32) / 255.0
+    dst_a = out[:, :, 3:4].astype(np.float32) / 255.0
+    out_a = src_a + dst_a * (1.0 - src_a)
+    safe_a = np.where(out_a > 1e-5, out_a, 1.0)
+    out_rgb = (canvas[:, :, :3].astype(np.float32) * src_a + out[:, :, :3].astype(np.float32) * dst_a * (1.0 - src_a)) / safe_a
+    out[:, :, :3] = np.clip(out_rgb, 0, 255).astype(np.uint8)
+    out[:, :, 3] = np.clip(out_a[:, :, 0] * 255.0, 0, 255).astype(np.uint8)
+    return crop_rgba(out, pad=1)
+
+
+def _add_rect_cutline(rgba: np.ndarray, border_px: int = 2, white_pad_px: int = 0) -> np.ndarray:
+    img = Image.fromarray(rgba, "RGBA")
+    w, h = img.size
+    total_pad = border_px + white_pad_px
+    canvas = Image.new("RGBA", (w + 2 * total_pad, h + 2 * total_pad), (255, 255, 255, 255))
+    canvas.paste(img, (total_pad, total_pad), img)
+    if border_px > 0:
+        draw = ImageDraw.Draw(canvas)
+        draw.rectangle([0, 0, canvas.width - 1, canvas.height - 1], outline=(180, 180, 180, 255), width=max(1, border_px))
+    return np.array(canvas)
+
+
+def render_pages(
+    stickers: List[dict],
+    opts: LayoutOptions,
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+) -> Tuple[List[Image.Image], dict]:
+    """Render shelf-packed pages from sticker dicts ({path, rule, keep_alpha})."""
+    px_per_mm = opts.dpi / 25.4
+    px_per_cm = px_per_mm * 10.0
+    page_w = max(200, int(round(opts.paper_w_cm * px_per_cm)))
+    page_h = max(200, int(round(opts.paper_h_cm * px_per_cm)))
+    margin_px = max(0, int(round(opts.margin_mm * px_per_mm)))
+    gap_px = max(0, int(round(opts.gap_mm * px_per_mm)))
+    contour_px = max(0, int(round(opts.contour_mm * px_per_mm)))
+
+    prepared: List[Tuple[np.ndarray, str]] = []
+    rect_count = 0
+    unique_count = 0
+    sheet_count = 0
+    total = len(stickers)
+    for i, st in enumerate(stickers, start=1):
+        arr = np.array(Image.open(st["path"]).convert("RGBA"))
+        rule = st.get("rule", "unique")
+        keep_alpha = bool(st.get("keep_alpha", False))
+        resized = _resize_piece(arr, rule, opts)
+        if rule == "sheet":
+            final = _add_rect_cutline(resized, border_px=2 if opts.cutline else 0, white_pad_px=0)
+        elif keep_alpha:
+            final = _add_white_contour(resized, contour_px=contour_px, cutline=opts.cutline) if (opts.cutline and contour_px > 0) else resized
+        elif rule == "rect":
+            wp = contour_px if opts.add_contour_to_rect else 0
+            final = _add_rect_cutline(resized, border_px=2 if opts.cutline else 0, white_pad_px=wp)
+        else:
+            final = _add_white_contour(resized, contour_px=contour_px, cutline=opts.cutline)
+        prepared.append((final, rule))
+        if rule == "rect":
+            rect_count += 1
+        elif rule == "sheet":
+            sheet_count += 1
+        else:
+            unique_count += 1
+        if progress_cb and (i % 20 == 0 or i == total):
+            progress_cb(i, total)
+
+    prepared.sort(key=lambda item: (-item[0].shape[0], -item[0].shape[1]))
+
+    bg_color = (0, 0, 0, 0) if opts.bg_mode == "transparent" else (255, 255, 255, 255)
+    pages: List[Image.Image] = []
+    cur = Image.new("RGBA", (page_w, page_h), bg_color)
+    x = margin_px
+    y = margin_px
+    row_h = 0
+    placed_on_page = 0
+    per_page_counts: List[int] = []
+
+    for rgba, _rule in prepared:
+        im = Image.fromarray(rgba, "RGBA")
+        sw, sh = im.size
+        if x > margin_px and x + sw > page_w - margin_px:
+            x = margin_px
+            y += row_h + gap_px
+            row_h = 0
+        if y > margin_px and y + sh > page_h - margin_px:
+            pages.append(cur if opts.bg_mode == "transparent" else cur.convert("RGB"))
+            per_page_counts.append(placed_on_page)
+            cur = Image.new("RGBA", (page_w, page_h), bg_color)
+            x = margin_px
+            y = margin_px
+            row_h = 0
+            placed_on_page = 0
+        cur.paste(im, (x, y), im)
+        x += sw + gap_px
+        row_h = max(row_h, sh)
+        placed_on_page += 1
+
+    if prepared:
+        pages.append(cur if opts.bg_mode == "transparent" else cur.convert("RGB"))
+        per_page_counts.append(placed_on_page)
+
+    stats = {
+        "page_w_px": page_w,
+        "page_h_px": page_h,
+        "dpi": opts.dpi,
+        "total_stickers": len(prepared),
+        "rect_count": rect_count,
+        "unique_count": unique_count,
+        "sheet_count": sheet_count,
+        "page_count": len(pages),
+        "per_page_counts": per_page_counts,
+        "bg_mode": opts.bg_mode,
+    }
+    return pages, stats
