@@ -7,8 +7,18 @@ const state = {
   splitOverrides: {}, // { [id]: { include: bool, rule: "rect"|"unique"|"sheet" } }
   cleanedStickers: [],
   cleanOverrides: {}, // { [id]: { include: bool, rule: "rect"|"unique"|"sheet" } }
+  tuneOverrides: {},  // { [id]: { bg_tolerance, edge_adjust, min_speck_pct, fill_holes, raw_mode, crop_expand } }
   filter: "split",
   pages: [],
+};
+
+const tuneState = {
+  id: null,
+  showRaw: false,
+  previewUrl: "",
+  rawUrl: "",
+  timer: null,
+  reqSeq: 0,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -484,7 +494,15 @@ function renderCleaned() {
       </div>
       <div class="st-foot">
         <span class="rule-btn ${s.rule}" style="cursor:default">${s.rule === "rect" ? "Dörtgen" : s.rule === "sheet" ? "Tam Sayfa" : "Unique"}</span>
-        <span class="st-dims">${s.w}×${s.h}</span>
+        <button type="button" class="tune-trigger ${s.tuned ? "tuned" : ""}" data-tune-id="${s.id}" title="Kenar ve arka plan ince ayarı">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
+            <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
+            <line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/>
+            <line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>
+          </svg>
+          Ayar
+        </button>
       </div>
     </div>
   `).join("");
@@ -505,6 +523,162 @@ function renderCleaned() {
       updateCleanedCounts();
     });
   });
+
+  grid.querySelectorAll("[data-tune-id]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openTuneModal(btn.dataset.tuneId);
+    });
+  });
+}
+
+function readTuneFormValues() {
+  return {
+    bg_tolerance: parseFloat($("tune-tol").value) || 20,
+    edge_adjust: parseInt($("tune-edge").value, 10) || 0,
+    min_speck_pct: parseFloat($("tune-speck").value) || 0,
+    crop_expand: parseFloat($("tune-crop").value) || 0,
+    fill_holes: $("tune-fill-holes").checked,
+    raw_mode: $("tune-raw-mode").checked,
+  };
+}
+
+function updateTuneSliderLabels() {
+  const v = readTuneFormValues();
+  $("tune-tol-val").textContent = `${Math.round(v.bg_tolerance)}`;
+  $("tune-edge-val").textContent = `${v.edge_adjust > 0 ? "+" : ""}${v.edge_adjust} px`;
+  $("tune-speck-val").textContent = `${Math.round(v.min_speck_pct)}%`;
+  $("tune-crop-val").textContent = `${Math.round(v.crop_expand)}%`;
+}
+
+function renderTuneImageDisplay() {
+  const img = $("tune-img");
+  const btn = $("tune-compare-btn");
+  if (tuneState.showRaw && tuneState.rawUrl) {
+    img.src = tuneState.rawUrl;
+    btn.textContent = "Sonucu Gör";
+  } else if (tuneState.previewUrl) {
+    img.src = tuneState.previewUrl;
+    btn.textContent = "Orijinali Gör";
+  }
+}
+
+async function fetchTunePreview(includeRaw = false) {
+  if (!tuneState.id) return;
+  const seq = ++tuneState.reqSeq;
+  $("tune-loading").classList.remove("hidden");
+  try {
+    const vals = readTuneFormValues();
+    const data = await apiJson("/api/tune-sticker", {
+      method: "POST",
+      body: JSON.stringify({
+        session_id: state.sessionId,
+        id: tuneState.id,
+        ...vals,
+        include_raw: includeRaw,
+        save: false,
+      }),
+    });
+    if (seq !== tuneState.reqSeq) return;
+    tuneState.previewUrl = data.preview_url;
+    if (data.raw_url) tuneState.rawUrl = data.raw_url;
+    $("tune-dims").textContent = `${data.w}×${data.h}`;
+    $("tune-crop-wrap").classList.toggle("hidden", !data.has_src_box);
+    renderTuneImageDisplay();
+  } catch (err) {
+    if (seq === tuneState.reqSeq) showStatus(err.message, "error");
+  } finally {
+    if (seq === tuneState.reqSeq) $("tune-loading").classList.add("hidden");
+  }
+}
+
+function scheduleTunePreview(includeRaw = false) {
+  updateTuneSliderLabels();
+  if (tuneState.timer) clearTimeout(tuneState.timer);
+  tuneState.timer = setTimeout(() => fetchTunePreview(includeRaw), 90);
+}
+
+function openTuneModal(id) {
+  const st = state.cleanedStickers.find((x) => x.id === id);
+  if (!st) return;
+  tuneState.id = id;
+  tuneState.showRaw = false;
+  tuneState.previewUrl = `${st.url}?t=${Date.now()}`;
+  tuneState.rawUrl = "";
+
+  const saved = state.tuneOverrides[id] || st.tune || {};
+  const globalTol = parseFloat($("opt-bg-tol").value) || 20;
+  $("tune-tol").value = saved.bg_tolerance !== undefined ? saved.bg_tolerance : globalTol;
+  $("tune-edge").value = saved.edge_adjust !== undefined ? saved.edge_adjust : 0;
+  $("tune-speck").value = saved.min_speck_pct !== undefined ? saved.min_speck_pct : 20;
+  $("tune-crop").value = saved.crop_expand !== undefined ? saved.crop_expand : 0;
+  $("tune-fill-holes").checked = saved.fill_holes !== undefined ? saved.fill_holes : true;
+  $("tune-raw-mode").checked = saved.raw_mode !== undefined ? saved.raw_mode : false;
+
+  $("tune-crop-wrap").classList.toggle("hidden", !st.has_src_box);
+  $("tune-modal-title").textContent = `İnce Ayar · ${st.source}`;
+  $("tune-dims").textContent = `${st.w}×${st.h}`;
+  $("tune-compare-btn").textContent = "Orijinali Gör";
+  $("tune-img").src = tuneState.previewUrl;
+  $("tune-stage").className = `tune-stage ${$("tune-checker").checked ? "checker" : ""}`;
+  updateTuneSliderLabels();
+  $("tune-modal").classList.remove("hidden");
+
+  // Load initial interactive preview + original reference image
+  fetchTunePreview(true);
+}
+
+function closeTuneModal() {
+  if (tuneState.timer) clearTimeout(tuneState.timer);
+  tuneState.id = null;
+  $("tune-modal").classList.add("hidden");
+}
+
+async function saveTuneModal(reset = false) {
+  if (!tuneState.id) return;
+  const id = tuneState.id;
+  $("tune-loading").classList.remove("hidden");
+  $("tune-save").disabled = true;
+  try {
+    const vals = readTuneFormValues();
+    const globalTol = parseFloat($("opt-bg-tol").value) || 20;
+    const data = await apiJson("/api/tune-sticker", {
+      method: "POST",
+      body: JSON.stringify({
+        session_id: state.sessionId,
+        id,
+        ...(reset ? { bg_tolerance: globalTol, reset: true } : vals),
+        save: true,
+      }),
+    });
+    if (reset) {
+      delete state.tuneOverrides[id];
+    } else {
+      state.tuneOverrides[id] = data.tune;
+    }
+    const item = state.cleanedStickers.find((x) => x.id === id);
+    if (item) {
+      item.w = data.w;
+      item.h = data.h;
+      item.tuned = data.tuned;
+      item.tune = data.tune;
+    }
+    // Update the card thumbnail IN-PLACE (zero scroll jump!)
+    const card = $("cleaned-grid").querySelector(`.st-card[data-id="${CSS.escape(id)}"]`);
+    if (card) {
+      const img = card.querySelector("img");
+      if (img) img.src = `${data.url}?t=${Date.now()}`;
+      const btn = card.querySelector("[data-tune-id]");
+      if (btn) btn.classList.toggle("tuned", !!data.tuned);
+    }
+    closeTuneModal();
+    showStatus(reset ? "Sticker varsayılan kesime sıfırlandı." : "Sticker ince ayarı kaydedildi.", "success");
+  } catch (err) {
+    showStatus(err.message, "error");
+  } finally {
+    $("tune-loading").classList.add("hidden");
+    $("tune-save").disabled = false;
+  }
 }
 
 function renderPages() {
@@ -586,6 +760,7 @@ async function runSplit() {
     state.splitOverrides = {};
     state.cleanedStickers = [];
     state.cleanOverrides = {};
+    state.tuneOverrides = {};
     state.pages = [];
     renderSplitItems();
     renderCleaned();
@@ -618,6 +793,7 @@ async function runClean() {
       body: JSON.stringify({
         session_id: state.sessionId,
         overrides: state.splitOverrides,
+        tune_overrides: state.tuneOverrides,
         remove_bg: $("opt-remove-bg").checked,
         preserve_alpha: $("opt-preserve-alpha").checked,
         bg_tolerance: parseFloat($("opt-bg-tol").value) || 20,
@@ -789,6 +965,7 @@ async function init() {
     state.splitOverrides = {};
     state.cleanedStickers = [];
     state.cleanOverrides = {};
+    state.tuneOverrides = {};
     state.pages = [];
     renderSources();
     renderDetectedSheets();
@@ -879,6 +1056,33 @@ async function init() {
   // Modal close
   $("modal-close").addEventListener("click", () => $("modal").classList.add("hidden"));
   $("modal").querySelector(".modal-backdrop").addEventListener("click", () => $("modal").classList.add("hidden"));
+
+  // Per-sticker Fine-Tune Modal events
+  document.querySelectorAll("[data-tune-close]").forEach((el) => {
+    el.addEventListener("click", closeTuneModal);
+  });
+  ["tune-tol", "tune-edge", "tune-speck"].forEach((id) => {
+    $(id).addEventListener("input", () => scheduleTunePreview(false));
+  });
+  $("tune-crop").addEventListener("input", () => scheduleTunePreview(true));
+  ["tune-fill-holes", "tune-raw-mode"].forEach((id) => {
+    $(id).addEventListener("change", () => scheduleTunePreview(false));
+  });
+  $("tune-compare-btn").addEventListener("click", () => {
+    tuneState.showRaw = !tuneState.showRaw;
+    renderTuneImageDisplay();
+  });
+  $("tune-checker").addEventListener("change", () => {
+    $("tune-stage").className = `tune-stage ${$("tune-checker").checked ? "checker" : ""}`;
+  });
+  $("tune-save").addEventListener("click", () => saveTuneModal(false));
+  $("tune-reset").addEventListener("click", () => saveTuneModal(true));
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (!$("tune-modal").classList.contains("hidden")) closeTuneModal();
+      if (!$("modal").classList.contains("hidden")) $("modal").classList.add("hidden");
+    }
+  });
 }
 
 init();

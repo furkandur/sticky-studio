@@ -8,7 +8,9 @@ Then open:
 
 from __future__ import annotations
 
+import base64
 import concurrent.futures
+import io
 import json
 import mimetypes
 import os
@@ -43,6 +45,7 @@ from sticker_engine import (  # noqa: E402
     extract_from_image,
     render_pages,
     split_and_classify_image,
+    tune_piece_background,
 )
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
@@ -533,6 +536,7 @@ class StickyHandler(BaseHTTPRequestHandler):
                         "rule": item["rule"],
                         "keep_alpha": item["keep_alpha"],
                         "already_cleaned": item["already_cleaned"],
+                        "src_box": item.get("src_box"),
                         "include": True,
                         "w": int(w),
                         "h": int(h),
@@ -565,6 +569,7 @@ class StickyHandler(BaseHTTPRequestHandler):
                 import numpy as np
                 split_manifest = json.loads(dirs["split_manifest"].read_text(encoding="utf-8"))
                 overrides = data.get("overrides", {})
+                tune_overrides = data.get("tune_overrides", {}) or {}
                 remove_bg = bool(data.get("remove_bg", True))
                 preserve_alpha = bool(data.get("preserve_alpha", True))
                 bg_tolerance = float(data.get("bg_tolerance", 20.0))
@@ -586,21 +591,42 @@ class StickyHandler(BaseHTTPRequestHandler):
                     src_p = dirs["split"] / m["id"]
                     if not src_p.is_file():
                         continue
-                    clean_jobs.append((m, rule, src_p))
+                    clean_jobs.append((m, rule, src_p, tune_overrides.get(m["id"])))
 
                 def clean_one(job):
-                    m, rule, src_p = job
+                    m, rule, src_p, custom_tune = job
                     arr = np.array(Image.open(src_p).convert("RGBA"))
-                    cleaned = clean_piece_background(
-                        arr,
-                        rule=rule,
-                        keep_alpha=bool(m.get("keep_alpha", False)),
-                        already_cleaned=bool(m.get("already_cleaned", False)),
-                        remove_bg=remove_bg,
-                        bg_tolerance=bg_tolerance,
-                        preserve_alpha=preserve_alpha,
-                        source_name=m.get("source", ""),
-                    )
+                    if custom_tune:
+                        src_full = None
+                        src_box = m.get("src_box")
+                        if src_box and m.get("source"):
+                            full_p = dirs["sources"] / m["source"]
+                            if full_p.is_file():
+                                src_full = np.array(Image.open(full_p).convert("RGBA"))
+                        cleaned, _ = tune_piece_background(
+                            arr,
+                            rule=rule,
+                            bg_tolerance=float(custom_tune.get("bg_tolerance", bg_tolerance)),
+                            edge_adjust=int(custom_tune.get("edge_adjust", 0)),
+                            min_speck_pct=float(custom_tune.get("min_speck_pct", 20)),
+                            fill_holes=bool(custom_tune.get("fill_holes", True)),
+                            raw_mode=bool(custom_tune.get("raw_mode", False)),
+                            keep_alpha=bool(m.get("keep_alpha", False)),
+                            src_rgba_full=src_full,
+                            src_box=src_box,
+                            crop_expand=float(custom_tune.get("crop_expand", 0)),
+                        )
+                    else:
+                        cleaned = clean_piece_background(
+                            arr,
+                            rule=rule,
+                            keep_alpha=bool(m.get("keep_alpha", False)),
+                            already_cleaned=bool(m.get("already_cleaned", False)),
+                            remove_bg=remove_bg,
+                            bg_tolerance=bg_tolerance,
+                            preserve_alpha=preserve_alpha,
+                            source_name=m.get("source", ""),
+                        )
                     out_p = dirs["extracted"] / m["id"]
                     thumb_p = dirs["thumbs"] / m["id"]
                     im = Image.fromarray(cleaned, "RGBA")
@@ -614,6 +640,9 @@ class StickyHandler(BaseHTTPRequestHandler):
                         "source": m["source"],
                         "rule": rule,
                         "keep_alpha": bool(m.get("keep_alpha", False)),
+                        "has_src_box": bool(m.get("src_box")),
+                        "tuned": bool(custom_tune),
+                        "tune": custom_tune,
                         "include": True,
                         "w": int(w),
                         "h": int(h),
@@ -635,6 +664,127 @@ class StickyHandler(BaseHTTPRequestHandler):
                     "unique_count": sum(1 for s in cleaned_meta if s["rule"] == "unique"),
                     "sheet_count": sum(1 for s in cleaned_meta if s["rule"] == "sheet"),
                 })
+                return
+
+            # Step 3B: Per-sticker interactive fine-tune preview & save
+            if path == "/api/tune-sticker":
+                data = self._read_json()
+                sid = data.get("session_id", "")
+                piece_id = str(data.get("id", ""))
+                if not SAFE_NAME_RE.match(piece_id):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Geçersiz sticker kimliği."})
+                    return
+                dirs = get_session_dirs(sid)
+                if not dirs["split_manifest"].is_file() or not dirs["manifest"].is_file():
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Sticker verisi bulunamadı."})
+                    return
+
+                import numpy as np
+                split_manifest = json.loads(dirs["split_manifest"].read_text(encoding="utf-8"))
+                manifest = json.loads(dirs["manifest"].read_text(encoding="utf-8"))
+                s_item = next((x for x in split_manifest if x["id"] == piece_id), None)
+                m_item = next((x for x in manifest if x["id"] == piece_id), None)
+                if not s_item or not m_item:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Sticker bulunamadı."})
+                    return
+
+                split_p = dirs["split"] / piece_id
+                if not split_p.is_file():
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Kaynak parça dosyası bulunamadı."})
+                    return
+
+                bg_tolerance = float(data.get("bg_tolerance", 20.0))
+                edge_adjust = int(data.get("edge_adjust", 0))
+                min_speck_pct = float(data.get("min_speck_pct", 20.0))
+                fill_holes = bool(data.get("fill_holes", True))
+                raw_mode = bool(data.get("raw_mode", False))
+                crop_expand = float(data.get("crop_expand", 0.0))
+                save_flag = bool(data.get("save", False))
+                include_raw = bool(data.get("include_raw", False))
+                reset_flag = bool(data.get("reset", False))
+
+                arr = np.array(Image.open(split_p).convert("RGBA"))
+                src_box = s_item.get("src_box")
+                src_full = None
+                if src_box and s_item.get("source"):
+                    full_p = dirs["sources"] / s_item["source"]
+                    if full_p.is_file():
+                        src_full = np.array(Image.open(full_p).convert("RGBA"))
+
+                if reset_flag:
+                    tuned = clean_piece_background(
+                        arr,
+                        rule=m_item["rule"],
+                        keep_alpha=bool(s_item.get("keep_alpha", False)),
+                        already_cleaned=bool(s_item.get("already_cleaned", False)),
+                        remove_bg=True,
+                        bg_tolerance=bg_tolerance,
+                        preserve_alpha=True,
+                        source_name=s_item.get("source", ""),
+                    )
+                    raw_view = arr
+                else:
+                    tuned, raw_view = tune_piece_background(
+                        arr,
+                        rule=m_item["rule"],
+                        bg_tolerance=bg_tolerance,
+                        edge_adjust=edge_adjust,
+                        min_speck_pct=min_speck_pct,
+                        fill_holes=fill_holes,
+                        raw_mode=raw_mode,
+                        keep_alpha=bool(s_item.get("keep_alpha", False)),
+                        src_rgba_full=src_full,
+                        src_box=src_box,
+                        crop_expand=crop_expand,
+                        max_preview_side=None if save_flag else 520,
+                    )
+
+                def _to_data_url(rgba_arr: np.ndarray) -> str:
+                    buf = io.BytesIO()
+                    Image.fromarray(rgba_arr, "RGBA").save(buf, "PNG", compress_level=1)
+                    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+                if save_flag:
+                    out_p = dirs["extracted"] / piece_id
+                    thumb_p = dirs["thumbs"] / piece_id
+                    im = Image.fromarray(tuned, "RGBA")
+                    im.save(out_p, "PNG", compress_level=1)
+                    im.thumbnail((220, 220), Image.Resampling.BILINEAR)
+                    im.save(thumb_p, "PNG", compress_level=1)
+                    h, w = tuned.shape[:2]
+                    tune_params = None if reset_flag else {
+                        "bg_tolerance": bg_tolerance,
+                        "edge_adjust": edge_adjust,
+                        "min_speck_pct": min_speck_pct,
+                        "fill_holes": fill_holes,
+                        "raw_mode": raw_mode,
+                        "crop_expand": crop_expand,
+                    }
+                    m_item["w"] = int(w)
+                    m_item["h"] = int(h)
+                    m_item["tuned"] = not reset_flag
+                    m_item["tune"] = tune_params
+                    dirs["manifest"].write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+                    self._send_json(HTTPStatus.OK, {
+                        "id": piece_id,
+                        "w": int(w),
+                        "h": int(h),
+                        "tuned": not reset_flag,
+                        "tune": tune_params,
+                        "url": f"/api/session/{sid}/file/thumbs/{piece_id}",
+                    })
+                    return
+
+                resp = {
+                    "id": piece_id,
+                    "w": int(tuned.shape[1]),
+                    "h": int(tuned.shape[0]),
+                    "has_src_box": bool(src_box),
+                    "preview_url": _to_data_url(tuned),
+                }
+                if include_raw:
+                    resp["raw_url"] = _to_data_url(raw_view)
+                self._send_json(HTTPStatus.OK, resp)
                 return
 
             # Legacy single-pass extract (kept for compatibility)

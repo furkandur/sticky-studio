@@ -446,6 +446,93 @@
     </div>
   </div>
 
+  <!-- Per-Sticker Fine-Tune Modal -->
+  <div id="tune-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="tune-modal-title">
+    <div class="modal-backdrop" data-tune-close></div>
+    <div class="modal-content tune-modal-content">
+      <div class="modal-head">
+        <div class="tune-head-left">
+          <span id="tune-modal-title">Sticker İnce Ayar</span>
+          <span id="tune-dims" class="badge"></span>
+        </div>
+        <button id="tune-close" class="btn btn-ghost btn-sm" data-tune-close>Kapat ×</button>
+      </div>
+
+      <div class="tune-body">
+        <div class="tune-preview-col">
+          <div id="tune-stage" class="tune-stage checker">
+            <img id="tune-img" alt="Sticker önizleme" />
+            <span id="tune-loading" class="tune-loading hidden">Güncelleniyor…</span>
+          </div>
+          <div class="tune-preview-bar">
+            <button type="button" id="tune-compare-btn" class="btn btn-ghost btn-sm">Orijinali Gör</button>
+            <label class="toggle-chip compact-chip">
+              <input id="tune-checker" type="checkbox" checked />
+              Izgara
+            </label>
+          </div>
+        </div>
+
+        <div class="tune-controls-col">
+          <div class="slider-group">
+            <div class="slider-head">
+              <label for="tune-tol">Arka Plan Toleransı</label>
+              <span class="slider-val" id="tune-tol-val">20</span>
+            </div>
+            <input id="tune-tol" type="range" min="1" max="80" step="1" value="20" />
+            <div class="slider-hint">Düşük: ince ayak/kanat korunur · Yüksek: daha fazla arka plan silinir</div>
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-head">
+              <label for="tune-edge">Kenar Genişlet / Daralt</label>
+              <span class="slider-val" id="tune-edge-val">0 px</span>
+            </div>
+            <input id="tune-edge" type="range" min="-8" max="14" step="1" value="0" />
+            <div class="slider-hint">Artı (+): kesilen ayak/kanat kenarlarını geri getirir · Eksi (-): fazlalığı kırpar</div>
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-head">
+              <label for="tune-speck">Küçük Detay Eşiği</label>
+              <span class="slider-val" id="tune-speck-val">20%</span>
+            </div>
+            <input id="tune-speck" type="range" min="0" max="100" step="5" value="20" />
+            <div class="slider-hint">0%: kopuk küçük kanat, ayak ve yıldız detaylarını korur</div>
+          </div>
+
+          <div class="slider-group" id="tune-crop-wrap">
+            <div class="slider-head">
+              <label for="tune-crop">Kırpma Alanı Genişletme</label>
+              <span class="slider-val" id="tune-crop-val">0%</span>
+            </div>
+            <input id="tune-crop" type="range" min="0" max="30" step="2" value="0" />
+            <div class="slider-hint">Çoklu sayfada kenardan kesilen uzuvları geri almak için alanı genişletin</div>
+          </div>
+
+          <div class="tune-toggles">
+            <label class="toggle-chip">
+              <input id="tune-fill-holes" type="checkbox" checked />
+              İç boşlukları doldur
+            </label>
+            <label class="toggle-chip">
+              <input id="tune-raw-mode" type="checkbox" />
+              Arka planı silme (Ham)
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="tune-foot">
+        <button type="button" id="tune-reset" class="btn btn-ghost btn-sm">Varsayılana Sıfırla</button>
+        <div class="bar-actions">
+          <button type="button" class="btn btn-ghost btn-sm" data-tune-close>İptal</button>
+          <button type="button" id="tune-save" class="btn btn-primary btn-sm">Kaydet &amp; Uygula</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Busy overlay -->
   <div id="busy" class="busy hidden" aria-live="polite">
     <div class="busy-card">

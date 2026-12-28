@@ -201,7 +201,7 @@ def _extract_components(
         rgba = crop_rgba(np.dstack([rgb[py0:py1, px0:px1], a_crop]), pad=1)
         if rgba.shape[0] < 14 or rgba.shape[1] < 14:
             continue
-        pieces.append((rgba, keep_alpha, force_rule))
+        pieces.append((rgba, keep_alpha, force_rule, (px0, py0, px1, py1)))
     return pieces
 
 
@@ -597,7 +597,7 @@ def _smart_general_split(rgb: np.ndarray, min_area: int) -> List[Tuple[np.ndarra
     if len(chosen) < 2:
         return []
 
-    pieces: List[Tuple[np.ndarray, bool, Optional[str]]] = []
+    pieces: List[Tuple[np.ndarray, bool, Optional[str], Optional[Tuple[int, int, int, int]]]] = []
     inv = 1.0 / scale
     for by0, bx0, by1, bx1, mask_crop in chosen:
         # Map coordinates back to full-resolution original RGB
@@ -616,7 +616,7 @@ def _smart_general_split(rgb: np.ndarray, min_area: int) -> List[Tuple[np.ndarra
             a_full = a_small
         rgba = crop_rgba(np.dstack([rgb[fy0:fy1, fx0:fx1], a_full]), pad=1)
         if rgba.shape[0] >= 14 and rgba.shape[1] >= 14:
-            pieces.append((rgba, False, None))
+            pieces.append((rgba, False, None, (fx0, fy0, fx1, fy1)))
     return pieces
 
 
@@ -803,7 +803,12 @@ def split_and_classify_image(path: Path, split_multi: bool = True, min_area: int
 
     def wrap(raw_pieces, already_cleaned: bool = False):
         out = []
-        for rgba, keep_a, force_r in raw_pieces:
+        for entry in raw_pieces:
+            if len(entry) == 4:
+                rgba, keep_a, force_r, src_box = entry
+            else:
+                rgba, keep_a, force_r = entry
+                src_box = None
             rule = classify_shape(rgba, force_rule=force_r)
             out.append({
                 "rgba": rgba,
@@ -811,6 +816,7 @@ def split_and_classify_image(path: Path, split_multi: bool = True, min_area: int
                 "rule": rule,
                 "source": name,
                 "already_cleaned": already_cleaned,
+                "src_box": list(src_box) if src_box is not None else None,
             })
         return out
 
@@ -828,11 +834,18 @@ def split_and_classify_image(path: Path, split_multi: bool = True, min_area: int
                 )
                 return wrap(raw, already_cleaned=True), False
             # Single opaque sheet inside a transparent outer border (like #11): try general interior split!
+            ys_a, xs_a = np.where(arr[:, :, 3] > 8)
+            off_x = int(xs_a.min()) if len(xs_a) else 0
+            off_y = int(ys_a.min()) if len(ys_a) else 0
             cropped_rgba = crop_rgba(arr, pad=0)
             if classify_shape(cropped_rgba) == "rect":
                 interior_pieces = _smart_general_split(cropped_rgba[:, :, :3], min_area=min_area)
                 if len(interior_pieces) >= 2:
-                    return wrap(interior_pieces, already_cleaned=True), False
+                    shifted = [
+                        (p_rgba, p_ka, p_fr, (b[0] + off_x, b[1] + off_y, b[2] + off_x, b[3] + off_y) if b else None)
+                        for (p_rgba, p_ka, p_fr, b) in interior_pieces
+                    ]
+                    return wrap(shifted, already_cleaned=True), False
         force = "rect" if name in KNOWN_RECT_SINGLES else None
         return wrap([(crop_rgba(arr, pad=2), True, force)], already_cleaned=True), False
 
@@ -1015,6 +1028,121 @@ def clean_piece_background(
     if source_name != "030_859061697722437724.jpg":
         fg = ndimage.binary_fill_holes(fg)
     return crop_rgba(np.dstack([rgb, smooth_alpha(fg)]), pad=2)
+
+
+def _disk_struct(radius: int) -> np.ndarray:
+    r = max(1, int(radius))
+    yy, xx = np.ogrid[-r:r + 1, -r:r + 1]
+    return (xx * xx + yy * yy) <= (r * r)
+
+
+def tune_piece_background(
+    split_rgba: np.ndarray,
+    rule: str = "unique",
+    bg_tolerance: float = 20.0,
+    edge_adjust: int = 0,
+    min_speck_pct: float = 20.0,
+    fill_holes: bool = True,
+    raw_mode: bool = False,
+    keep_alpha: bool = False,
+    src_rgba_full: Optional[np.ndarray] = None,
+    src_box: Optional[List[int]] = None,
+    crop_expand: float = 0.0,
+    max_preview_side: Optional[int] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Per-sticker fine-tuning with interactive sliders.
+
+    Returns (tuned_rgba, raw_crop_rgba) so the UI can also show a Before/Original comparison.
+    """
+    # Build working raw RGBA crop (expand around src_box on original sheet if available & requested)
+    work_rgba = split_rgba
+    expanded_from_sheet = False
+    inner_box_rel = None  # (rx0, ry0, rx1, ry1) of original piece inside expanded crop
+    if src_rgba_full is not None and src_box and len(src_box) == 4:
+        sh, sw = src_rgba_full.shape[:2]
+        x0, y0, x1, y1 = [int(v) for v in src_box]
+        bw, bh = max(1, x1 - x0), max(1, y1 - y0)
+        # Always give at least a small 6% breathing room when re-segmenting from sheet so border median is pure bg
+        exp_frac = max(0.06, min(0.35, float(crop_expand) / 100.0))
+        dx = int(round(bw * exp_frac))
+        dy = int(round(bh * exp_frac))
+        nx0, ny0 = max(0, x0 - dx), max(0, y0 - dy)
+        nx1, ny1 = min(sw, x1 + dx), min(sh, y1 + dy)
+        if nx1 - nx0 >= 14 and ny1 - ny0 >= 14:
+            work_rgba = src_rgba_full[ny0:ny1, nx0:nx1].copy()
+            expanded_from_sheet = True
+            inner_box_rel = (x0 - nx0, y0 - ny0, x1 - nx0, y1 - ny0)
+
+    # Optional fast preview downscale (keeps live slider feedback snappy <60ms!)
+    scale = 1.0
+    if max_preview_side and max(work_rgba.shape[:2]) > max_preview_side:
+        oh, ow = work_rgba.shape[:2]
+        scale = max_preview_side / max(oh, ow)
+        nw = max(16, int(round(ow * scale)))
+        nh = max(16, int(round(oh * scale)))
+        work_rgba = np.array(Image.fromarray(work_rgba, "RGBA").resize((nw, nh), Image.Resampling.BILINEAR))
+        if inner_box_rel is not None:
+            inner_box_rel = tuple(int(round(v * scale)) for v in inner_box_rel)
+
+    rgb = work_rgba[:, :, :3]
+    h, w = rgb.shape[:2]
+    raw_view = np.dstack([rgb, np.full((h, w), 255, dtype=np.uint8)])
+
+    if raw_mode or rule == "sheet":
+        return work_rgba.copy() if (keep_alpha and has_real_alpha(work_rgba)) else raw_view, raw_view
+
+    # Compute foreground mask from either existing alpha (if native transparent PNG) or color flood-fill
+    if keep_alpha and has_real_alpha(work_rgba):
+        # Map tolerance (1..80) -> alpha cutoff threshold (1..220)
+        alpha_thresh = int(np.clip(round(bg_tolerance * 2.5), 2, 230))
+        fg = work_rgba[:, :, 3] >= alpha_thresh
+    else:
+        tol = float(np.clip(bg_tolerance, 1.0, 90.0))
+        bg = flood_bg_mask(rgb, tol=tol)
+        fg = ~bg
+
+    # When expanded from a dense multi-sticker sheet, drop unrelated neighbor pieces touching outer border
+    if expanded_from_sheet and inner_box_rel is not None:
+        rx0, ry0, rx1, ry1 = inner_box_rel
+        # Allow a generous halo around the original piece (for recovered wings/feet) while excluding distant neighbors
+        pad_x = max(6, int(round((rx1 - rx0) * 0.28)))
+        pad_y = max(6, int(round((ry1 - ry0) * 0.28)))
+        keep_zone = np.zeros((h, w), dtype=bool)
+        keep_zone[max(0, ry0 - pad_y):min(h, ry1 + pad_y), max(0, rx0 - pad_x):min(w, rx1 + pad_x)] = True
+        lbl, n = ndimage.label(fg, structure=np.ones((3, 3)))
+        if n > 1:
+            keep_mask = np.zeros((h, w), dtype=bool)
+            for i in range(1, n + 1):
+                comp = lbl == i
+                if np.any(comp & keep_zone):
+                    keep_mask |= comp
+            if np.any(keep_mask):
+                fg = keep_mask
+
+    # Small speck threshold (0% = keep all tiny feet/wings/stars; 100% = strong dust removal)
+    speck_frac = float(np.clip(min_speck_pct, 0.0, 100.0)) / 100.0
+    if speck_frac > 0.0:
+        min_speck = max(4, int(round(h * w * 0.004 * (speck_frac ** 1.6))))
+        fg = clean_small_specks(fg, min_area=min_speck)
+
+    if fill_holes:
+        fg = ndimage.binary_fill_holes(fg)
+
+    # Edge expansion / erosion in pixels (scaled proportionally in preview mode)
+    adj = int(round(edge_adjust * scale))
+    if adj > 0:
+        fg = ndimage.binary_dilation(fg, structure=_disk_struct(min(20, adj)))
+    elif adj < 0:
+        eroded = ndimage.binary_erosion(fg, structure=_disk_struct(min(15, -adj)))
+        if np.any(eroded):
+            fg = eroded
+
+    if not np.any(fg):
+        # Never return a completely blank image; fallback to raw
+        return raw_view, raw_view
+
+    out_rgba = np.dstack([rgb, smooth_alpha(fg)])
+    return crop_rgba(out_rgba, pad=2), raw_view
 
 
 def _resize_piece(rgba: np.ndarray, rule: str, opts: LayoutOptions) -> np.ndarray:
