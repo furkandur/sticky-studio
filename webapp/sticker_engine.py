@@ -75,11 +75,70 @@ def border_median_color(rgb: np.ndarray) -> np.ndarray:
     return np.median(edge, axis=0).astype(np.float32)
 
 
-def flood_bg_mask(rgb: np.ndarray, tol: float = 20.0) -> np.ndarray:
+def _rgb_grad_mag(rgb_f: np.ndarray) -> np.ndarray:
+    """Fast local RGB gradient magnitude to detect thin outlines (wings, feet, whiskers)."""
+    gx = np.zeros(rgb_f.shape[:2], dtype=np.float32)
+    gy = np.zeros(rgb_f.shape[:2], dtype=np.float32)
+    dx = np.abs(rgb_f[:, 1:, :] - rgb_f[:, :-1, :]).max(axis=2)
+    dy = np.abs(rgb_f[1:, :, :] - rgb_f[:-1, :, :]).max(axis=2)
+    gx[:, :-1] = np.maximum(gx[:, :-1], dx)
+    gx[:, 1:] = np.maximum(gx[:, 1:], dx)
+    gy[:-1, :] = np.maximum(gy[:-1, :], dy)
+    gy[1:, :] = np.maximum(gy[1:, :], dy)
+    return np.maximum(gx, gy)
+
+
+def _recover_nearby_details(main_fg: np.ndarray, raw_fg: np.ndarray, max_dist: int = 8, min_detail_area: int = 8) -> np.ndarray:
+    """Rescue thin detached limbs, feet, wings, or sparkles near the main sticker body."""
+    if not np.any(main_fg):
+        return raw_fg
+    extra = raw_fg & (~main_fg)
+    if not np.any(extra):
+        return main_fg
+    zone = ndimage.binary_dilation(main_fg, structure=_disk_struct(max(1, int(max_dist))))
+    lbl, n = ndimage.label(extra, structure=np.ones((3, 3)))
+    if n == 0:
+        return main_fg
+    counts = np.bincount(lbl.ravel())
+    rescued = main_fg.copy()
+    slices = ndimage.find_objects(lbl)
+    for i in range(1, n + 1):
+        if int(counts[i]) < min_detail_area:
+            continue
+        sl = slices[i - 1]
+        if not sl:
+            continue
+        comp = lbl[sl] == i
+        if np.any(comp & zone[sl]):
+            rescued[sl] |= comp
+    return rescued
+
+
+def flood_bg_mask(rgb: np.ndarray, tol: float = 20.0, edge_protect: bool = True) -> np.ndarray:
+    """Edge-aware and pastel-safe border flood-fill background detector.
+
+    Protects thin outlines, pale wings/feet, and soft pastel limbs from being eaten by flood-fill.
+    """
     h, w, _ = rgb.shape
+    rgb_f = rgb.astype(np.float32)
     bg_col = border_median_color(rgb)
-    dist = np.linalg.norm(rgb.astype(np.float32) - bg_col[None, None, :], axis=2)
+    dist = np.linalg.norm(rgb_f - bg_col[None, None, :], axis=2)
+
     is_bg = dist <= tol
+
+    # Protect subtle pastel colors (e.g. pale yellow feet, baby-pink/blue wings) against neutral white/gray bg
+    bg_sat = float(bg_col.max() - bg_col.min())
+    if bg_sat < 16.0 and tol > 10.0:
+        px_sat = rgb_f.max(axis=2) - rgb_f.min(axis=2)
+        pastel_fg = (px_sat >= max(16.0, bg_sat + 12.0)) & (dist > max(6.0, tol * 0.42))
+        is_bg = is_bg & (~pastel_fg)
+
+    # Edge barrier: prevent flood-fill from leaking across faint outlines into pale wings/ears/feet
+    if edge_protect and tol >= 12.0:
+        grad = _rgb_grad_mag(rgb_f)
+        edge_wall = (grad >= max(14.0, tol * 0.65)) & (dist > max(5.0, tol * 0.35))
+        is_bg = is_bg & (~edge_wall)
+
     border = np.zeros((h, w), dtype=bool)
     border[0, :] = border[-1, :] = border[:, 0] = border[:, -1] = True
     seed = is_bg & border
@@ -680,20 +739,31 @@ def _general_split_white_rings_boxes(rgb: np.ndarray, min_area: int) -> List[Tup
     outer_bg = np.isin(lbl, list(bg_labels))
     ring_r = max(3, min(14, int(min(h, w) * 0.015)))
     dist = ndimage.distance_transform_edt(~islands_mask)
-    fg = (islands_mask | ((dist <= ring_r) & w_closed)) & (~outer_bg)
-    fg = ndimage.binary_fill_holes(fg)
-    fg = ndimage.binary_opening(fg, structure=np.ones((3, 3)))
+    raw_fg = (islands_mask | ((dist <= ring_r) & w_closed)) & (~outer_bg)
+    raw_fg = ndimage.binary_fill_holes(raw_fg)
+    # Use opening only to detach thin stray bridges; preserve thin feet/wings via Voronoi re-attachment!
+    fg = ndimage.binary_opening(raw_fg, structure=np.ones((3, 3)))
     min_final = max(min_area, int(h * w * 0.0025))
     fg = _split_oversized_blobs(fg, min_final)
 
     flbl, fn = ndimage.label(fg, structure=np.ones((3, 3)))
     fcounts = np.bincount(flbl.ravel())
-    fslices = ndimage.find_objects(flbl)
+    valid_ids = [i for i in range(1, fn + 1) if int(fcounts[i]) >= min_final]
+    if len(valid_ids) < 2:
+        return []
+
+    # Re-attach any thin wings/feet/tails in raw_fg within 4px of a valid body to their nearest sticker
+    valid_mask = np.isin(flbl, valid_ids)
+    flbl_clean = np.where(valid_mask, flbl, 0)
+    d_to_body, nearest_idx = ndimage.distance_transform_edt(flbl_clean == 0, return_indices=True)
+    recover_px = raw_fg & (~valid_mask) & (d_to_body <= 4.0)
+    if np.any(recover_px):
+        flbl_clean[recover_px] = flbl_clean[nearest_idx[0][recover_px], nearest_idx[1][recover_px]]
+
+    fslices = ndimage.find_objects(flbl_clean)
     boxes = []
-    for i in range(1, fn + 1):
-        if int(fcounts[i]) < min_final:
-            continue
-        sl = fslices[i - 1]
+    for i in valid_ids:
+        sl = fslices[i - 1] if i - 1 < len(fslices) else None
         if not sl:
             continue
         y0, y1, x0, x1 = sl[0].start, sl[0].stop, sl[1].start, sl[1].stop
@@ -706,19 +776,23 @@ def _general_split_white_rings_boxes(rgb: np.ndarray, min_area: int) -> List[Tup
     for y0, x0, y1, x1, i in boxes:
         py0, px0 = max(0, y0 - 2), max(0, x0 - 2)
         py1, px1 = min(h, y1 + 2), min(w, x1 + 2)
-        comp = ndimage.binary_fill_holes(flbl[py0:py1, px0:px1] == i)
+        comp = ndimage.binary_fill_holes(flbl_clean[py0:py1, px0:px1] == i)
         out.append((py0, px0, py1, px1, comp))
     return out
 
 
 def _general_split_dominant_bg_boxes(rgb: np.ndarray, min_area: int) -> List[Tuple[int, int, int, int, np.ndarray]]:
-    """Fast box+mask variant of dominant-bg sheet splitter (runs on <=900px working copy)."""
+    """Fast box+mask variant of dominant-bg sheet splitter (runs on <=900px working copy).
+
+    Preserves thin wings, feet, whiskers, and pale details using Voronoi-safe limb recovery.
+    """
     h, w, _ = rgb.shape
     rgb_f = rgb.astype(np.float32)
     lum = rgb_f.mean(axis=2)
     sat = rgb_f.max(axis=2) - rgb_f.min(axis=2)
 
-    is_white = (lum >= 238) & (sat <= 22)
+    # Tighter white-bg threshold so pale/pastel wings and feet aren't misclassified as background
+    is_white = (lum >= 242) & (sat <= 16)
     bg = None
     if float(is_white.mean()) >= 0.16:
         q_hits = sum(
@@ -737,7 +811,7 @@ def _general_split_dominant_bg_boxes(rgb: np.ndarray, min_area: int) -> List[Tup
         if float(cnts[top_idx]) / (h * w) >= 0.18:
             c_top = int(vals[top_idx])
             dom_rgb = np.array([(c_top >> 8) * 16 + 8, ((c_top >> 4) & 15) * 16 + 8, (c_top & 15) * 16 + 8], dtype=np.float32)
-            cand_bg = np.linalg.norm(rgb_f - dom_rgb[None, None, :], axis=2) < 26.0
+            cand_bg = np.linalg.norm(rgb_f - dom_rgb[None, None, :], axis=2) < 23.0
             q_hits = sum(
                 float(cand_bg[r0:r1, c0:c1].mean()) > 0.08
                 for r0, r1 in ((0, h // 2), (h // 2, h))
@@ -755,7 +829,10 @@ def _general_split_dominant_bg_boxes(rgb: np.ndarray, min_area: int) -> List[Tup
     large_bg[0] = False
     bg_clean = large_bg[bg_lbl]
 
-    fg = ndimage.binary_opening(~bg_clean, structure=np.ones((3, 3)))
+    raw_fg = ~bg_clean
+    # Use a gentle 3x3 cross (not full 3x3 square) opening to detach dust without erasing thin legs/wings
+    cross = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=bool)
+    fg = ndimage.binary_opening(raw_fg, structure=cross)
     min_final = max(min_area, int(h * w * 0.0025))
     fg = clean_small_specks(fg, min_area=min_final)
     fg = ndimage.binary_fill_holes(fg)
@@ -763,13 +840,39 @@ def _general_split_dominant_bg_boxes(rgb: np.ndarray, min_area: int) -> List[Tup
 
     lbl, n = ndimage.label(fg, structure=np.ones((3, 3)))
     counts = np.bincount(lbl.ravel())
-    slices = ndimage.find_objects(lbl)
+    valid_ids = [
+        i for i in range(1, n + 1)
+        if min_final <= int(counts[i]) <= int(h * w * 0.72)
+    ]
+    if len(valid_ids) < 2:
+        return []
+
+    # Voronoi-safe limb/wing recovery: re-attach ALL thin raw_fg pixels connected to or within 4px of each body!
+    valid_mask = np.isin(lbl, valid_ids)
+    lbl_clean = np.where(valid_mask, lbl, 0)
+    d_to_body, nearest_idx = ndimage.distance_transform_edt(lbl_clean == 0, return_indices=True)
+    # Any raw_fg component touching ONLY ONE valid sticker body is safely part of that sticker (long thin legs/wings!)
+    raw_lbl, raw_n = ndimage.label(raw_fg, structure=np.ones((3, 3)))
+    if raw_n > 0:
+        raw_slices = ndimage.find_objects(raw_lbl)
+        for r_id in range(1, raw_n + 1):
+            sl = raw_slices[r_id - 1]
+            if not sl:
+                continue
+            r_comp = raw_lbl[sl] == r_id
+            touched = np.unique(lbl_clean[sl][r_comp])
+            touched = touched[touched > 0]
+            if len(touched) == 1:
+                lbl_clean[sl] = np.where(r_comp, touched[0], lbl_clean[sl])
+    # Also rescue tiny detached wing tips / feet within 4px of a body (closest body wins)
+    nearby_extra = raw_fg & (lbl_clean == 0) & (d_to_body <= 4.0)
+    if np.any(nearby_extra):
+        lbl_clean[nearby_extra] = lbl_clean[nearest_idx[0][nearby_extra], nearest_idx[1][nearby_extra]]
+
+    slices = ndimage.find_objects(lbl_clean)
     boxes = []
-    for i in range(1, n + 1):
-        area = int(counts[i])
-        if area < min_final or area > int(h * w * 0.72):
-            continue
-        sl = slices[i - 1]
+    for i in valid_ids:
+        sl = slices[i - 1] if i - 1 < len(slices) else None
         if not sl:
             continue
         y0, y1, x0, x1 = sl[0].start, sl[0].stop, sl[1].start, sl[1].stop
@@ -785,7 +888,7 @@ def _general_split_dominant_bg_boxes(rgb: np.ndarray, min_area: int) -> List[Tup
     for y0, x0, y1, x1, i in boxes:
         py0, px0 = max(0, y0 - 2), max(0, x0 - 2)
         py1, px1 = min(h, y1 + 2), min(w, x1 + 2)
-        comp = ndimage.binary_fill_holes(lbl[py0:py1, px0:px1] == i)
+        comp = ndimage.binary_fill_holes(lbl_clean[py0:py1, px0:px1] == i)
         out.append((py0, px0, py1, px1, comp))
     return out
 
@@ -1021,10 +1124,15 @@ def clean_piece_background(
         return crop_rgba(np.dstack([rgb, smooth_alpha(fg)]), pad=2)
 
     tol = max(bg_tolerance, 30.0) if source_name == "064_859061697722425144.jpg" else (
-        bg_tolerance if lum_bg > 248 else max(bg_tolerance, 26.0)
+        bg_tolerance if lum_bg > 235 else max(bg_tolerance, 22.0)
     )
-    bg = flood_bg_mask(rgb, tol=tol)
-    fg = clean_small_specks(~bg, min_area=max(120, int(rgb.shape[0] * rgb.shape[1] * 0.0005)))
+    bg = flood_bg_mask(rgb, tol=tol, edge_protect=True)
+    raw_fg = ~bg
+    min_body = max(120, int(rgb.shape[0] * rgb.shape[1] * 0.0005))
+    main_fg = clean_small_specks(raw_fg, min_area=min_body)
+    # Rescue delicate thin legs, wings, antennae, or sparkles close to the main body
+    attach_r = max(6, min(18, int(min(rgb.shape[:2]) * 0.025)))
+    fg = _recover_nearby_details(main_fg, raw_fg, max_dist=attach_r, min_detail_area=8)
     if source_name != "030_859061697722437724.jpg":
         fg = ndimage.binary_fill_holes(fg)
     return crop_rgba(np.dstack([rgb, smooth_alpha(fg)]), pad=2)
