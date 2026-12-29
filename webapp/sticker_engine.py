@@ -1990,12 +1990,90 @@ def _add_rect_cutline(rgba: np.ndarray, border_px: int = 2, white_pad_px: int = 
     return np.array(canvas)
 
 
+class _MaxRectsBin:
+    """2D MaxRects (Best Short Side Fit) bin for tight A4 sticker sheet packing with zero wasted pockets."""
+
+    def __init__(self, width: int, height: int) -> None:
+        self.width = width
+        self.height = height
+        self.free_rects: List[Tuple[int, int, int, int]] = [(0, 0, width, height)]
+        self.placements: List[Tuple[int, int, int, int, bool, np.ndarray]] = []  # (x, y, w, h, rotated, rgba)
+
+    def find_best(self, req_w: int, req_h: int, allow_rotate: bool = True):
+        best_score = None
+        best_rect = None
+        best_rot = False
+        for fx, fy, fw, fh in self.free_rects:
+            if req_w <= fw and req_h <= fh:
+                rem_w = fw - req_w
+                rem_h = fh - req_h
+                score = (min(rem_w, rem_h), max(rem_w, rem_h), 0, fy, fx)
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_rect = (fx, fy, req_w, req_h)
+                    best_rot = False
+            if allow_rotate and req_w != req_h and req_h <= fw and req_w <= fh:
+                rem_w = fw - req_h
+                rem_h = fh - req_w
+                # Slight preference (+1) for upright 0-deg when fit is identical
+                score = (min(rem_w, rem_h), max(rem_w, rem_h), 1, fy, fx)
+                if best_score is None or score < best_score:
+                    best_score = score
+                    best_rect = (fx, fy, req_h, req_w)
+                    best_rot = True
+        return best_rect, best_rot, best_score
+
+    def place(self, px: int, py: int, pw: int, ph: int, rotated: bool, rgba: np.ndarray) -> None:
+        self.placements.append((px, py, pw, ph, rotated, rgba))
+        px2 = px + pw
+        py2 = py + ph
+        next_free: List[Tuple[int, int, int, int]] = []
+        for fx, fy, fw, fh in self.free_rects:
+            fx2 = fx + fw
+            fy2 = fy + fh
+            if px >= fx2 or px2 <= fx or py >= fy2 or py2 <= fy:
+                next_free.append((fx, fy, fw, fh))
+                continue
+            if px > fx:
+                next_free.append((fx, fy, px - fx, fh))
+            if px2 < fx2:
+                next_free.append((px2, fy, fx2 - px2, fh))
+            if py > fy:
+                next_free.append((fx, fy, fw, py - fy))
+            if py2 < fy2:
+                next_free.append((fx, py2, fw, fy2 - py2))
+
+        # Prune any free rectangle completely contained inside another free rectangle
+        pruned: List[Tuple[int, int, int, int]] = []
+        n = len(next_free)
+        for i in range(n):
+            ax, ay, aw, ah = next_free[i]
+            ax2, ay2 = ax + aw, ay + ah
+            contained = False
+            for j in range(n):
+                if i == j:
+                    continue
+                bx, by, bw, bh = next_free[j]
+                if bx <= ax and by <= ay and (bx + bw) >= ax2 and (by + bh) >= ay2:
+                    if (ax, ay, aw, ah) == (bx, by, bw, bh) and j > i:
+                        continue
+                    contained = True
+                    break
+            if not contained:
+                pruned.append((ax, ay, aw, ah))
+        self.free_rects = pruned
+
+
 def render_pages(
     stickers: List[dict],
     opts: LayoutOptions,
     progress_cb: Optional[Callable[[int, int], None]] = None,
 ) -> Tuple[List[Image.Image], dict]:
-    """Render shelf-packed pages from sticker dicts ({path, rule, keep_alpha})."""
+    """Render tightly 2D-packed pages (MaxRects-BSSF) from sticker dicts ({path, rule, keep_alpha}).
+
+    Packs full-page ('sheet') stickers first, then backfills EVERY remaining empty space on
+    earlier pages with smaller ('rect' / 'unique') stickers before opening new pages.
+    """
     px_per_mm = opts.dpi / 25.4
     px_per_cm = px_per_mm * 10.0
     page_w = max(200, int(round(opts.paper_w_cm * px_per_cm)))
@@ -2033,40 +2111,63 @@ def render_pages(
         if progress_cb and (i % 20 == 0 or i == total):
             progress_cb(i, total)
 
-    prepared.sort(key=lambda item: (-item[0].shape[0], -item[0].shape[1]))
+    # Pack 'sheet' (Tam Sayfa) stickers first (largest area first), then smaller stickers (largest first)
+    # so big items pack cleanly together and smaller stickers flood every leftover pocket!
+    prepared.sort(key=lambda item: (
+        0 if item[1] == "sheet" else 1,
+        -(item[0].shape[0] * item[0].shape[1]),
+        -max(item[0].shape[0], item[0].shape[1]),
+    ))
+
+    usable_w = max(64, page_w - 2 * margin_px)
+    usable_h = max(64, page_h - 2 * margin_px)
+    bin_w = usable_w + gap_px
+    bin_h = usable_h + gap_px
+
+    bins: List[_MaxRectsBin] = []
+
+    for rgba, _rule in prepared:
+        sh, sw = rgba.shape[:2]
+        # Clamp oversized single item defensively to usable page bounds
+        if sw > usable_w or sh > usable_h:
+            sc = min(usable_w / max(1, sw), usable_h / max(1, sh))
+            sw = max(1, int(round(sw * sc)))
+            sh = max(1, int(round(sh * sc)))
+            rgba = np.array(Image.fromarray(rgba, "RGBA").resize((sw, sh), Image.Resampling.LANCZOS))
+        req_w = sw + gap_px
+        req_h = sh + gap_px
+
+        placed = False
+        # First-Fit across ALL already-open pages (Page 1, Page 2, ...) so earlier pages fill completely!
+        for b in bins:
+            rect, rot, _score = b.find_best(req_w, req_h, allow_rotate=True)
+            if rect is not None:
+                b.place(rect[0], rect[1], rect[2], rect[3], rot, rgba)
+                placed = True
+                break
+
+        if not placed:
+            nb = _MaxRectsBin(bin_w, bin_h)
+            rect, rot, _score = nb.find_best(req_w, req_h, allow_rotate=True)
+            if rect is None:
+                nb.place(0, 0, min(req_w, bin_w), min(req_h, bin_h), False, rgba)
+            else:
+                nb.place(rect[0], rect[1], rect[2], rect[3], rot, rgba)
+            bins.append(nb)
 
     bg_color = (0, 0, 0, 0) if opts.bg_mode == "transparent" else (255, 255, 255, 255)
     pages: List[Image.Image] = []
-    cur = Image.new("RGBA", (page_w, page_h), bg_color)
-    x = margin_px
-    y = margin_px
-    row_h = 0
-    placed_on_page = 0
     per_page_counts: List[int] = []
 
-    for rgba, _rule in prepared:
-        im = Image.fromarray(rgba, "RGBA")
-        sw, sh = im.size
-        if x > margin_px and x + sw > page_w - margin_px:
-            x = margin_px
-            y += row_h + gap_px
-            row_h = 0
-        if y > margin_px and y + sh > page_h - margin_px:
-            pages.append(cur if opts.bg_mode == "transparent" else cur.convert("RGB"))
-            per_page_counts.append(placed_on_page)
-            cur = Image.new("RGBA", (page_w, page_h), bg_color)
-            x = margin_px
-            y = margin_px
-            row_h = 0
-            placed_on_page = 0
-        cur.paste(im, (x, y), im)
-        x += sw + gap_px
-        row_h = max(row_h, sh)
-        placed_on_page += 1
-
-    if prepared:
+    for b in bins:
+        cur = Image.new("RGBA", (page_w, page_h), bg_color)
+        for px, py, _pw, _ph, rot, rgba in b.placements:
+            im = Image.fromarray(rgba, "RGBA")
+            if rot:
+                im = im.transpose(Image.Transpose.ROTATE_90)
+            cur.paste(im, (margin_px + px, margin_px + py), im)
         pages.append(cur if opts.bg_mode == "transparent" else cur.convert("RGB"))
-        per_page_counts.append(placed_on_page)
+        per_page_counts.append(len(b.placements))
 
     stats = {
         "page_w_px": page_w,

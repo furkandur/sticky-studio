@@ -4,6 +4,12 @@ Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini taki
 
 ## [Unreleased]
 
+## [2.2.0] — 2026-12-29
+### İyileştirildi
+- **2D MaxRects (BSSF) Sayfa Yerleşim Motoru:** Eski 1 boyutlu satır yerleşimi yerine 2 boyutlu `MaxRects` kutu yerleşim algoritması (`_MaxRectsBin`) eklendi.
+  - **Tam Sayfa + Tekli Sticker Birlikte Sıkı Yerleşim:** Önce **Tam Sayfa** stickerlar (gerektiğinde 90° döndürülerek) mümkün olan en az sayfaya yerleştirilir; ardından her sayfadaki tüm yan ve alt boş cepler **Dörtgen** ve **Unique** tekli stickerlarla doldurulur.
+  - Eski sayfalar tamamen dolmadan yeni sayfa açılmaz; kenar boşlukları ve sticker aralıkları çakışma olmadan korunur.
+
 ## [2.1.0] — 2026-12-29
 ### İyileştirildi
 - **Hibrit Çoklu Sayfa Ayırma & Kesim Motoru (25 Gerçek Kawaii Panosu Üzerinde Doğrulandı):**
