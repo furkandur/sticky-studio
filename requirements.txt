@@ -1,3 +1,5 @@
-Pillow>=10.3.0,<12
-numpy>=1.26.0,<3
-scipy>=1.13.0,<2
+Pillow>=10.3.0
+numpy>=1.26.0
+scipy>=1.13.0
+opencv-python-headless>=4.10.0
+onnxruntime>=1.19.0

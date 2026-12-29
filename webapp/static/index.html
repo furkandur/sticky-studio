@@ -72,22 +72,18 @@
       <nav class="stepper" aria-label="İşlem adımları">
         <button class="step-pill active" data-step="1" id="pill-1">
           <span class="step-num">1</span>
-          <span class="step-label">Pinler</span>
+          <span class="step-label">Görseller</span>
+          <span class="pill-count" id="pill-count-1">0</span>
         </button>
         <button class="step-pill" data-step="2" id="pill-2">
           <span class="step-num">2</span>
-          <span class="step-label">Şekiller</span>
+          <span class="step-label">Atölye</span>
           <span class="pill-count" id="pill-count-2">0</span>
         </button>
         <button class="step-pill" data-step="3" id="pill-3">
           <span class="step-num">3</span>
-          <span class="step-label">Temizle</span>
+          <span class="step-label">Baskı</span>
           <span class="pill-count" id="pill-count-3">0</span>
-        </button>
-        <button class="step-pill" data-step="4" id="pill-4">
-          <span class="step-num">4</span>
-          <span class="step-label">Sayfalar</span>
-          <span class="pill-count" id="pill-count-4">0</span>
         </button>
       </nav>
     </div>
@@ -101,12 +97,12 @@
       <button id="status-close" class="status-close" aria-label="Kapat">×</button>
     </div>
 
-    <!-- STEP 1: IMPORT PINS VIA PINTEREST BOARD URL OR LOCAL FILE UPLOAD -->
+    <!-- STEP 1: COLLECT SOURCES & PICK PER-IMAGE ROLE -->
     <section id="panel-1" class="panel active">
       <div class="panel-head">
         <div>
-          <h2>Görselleri Aktar</h2>
-          <p class="hint">Herkese açık Pinterest pano bağlantısı girin veya cihazınızdan görsel yükleyin.</p>
+          <h2>1. Görselleri Topla</h2>
+          <p class="hint">Pinterest panosundan çekin veya cihazınızdan yükleyin. Çoklu sayfalar otomatik algılanır; isterseniz her görselin nasıl işleneceğini tek tıkla değiştirebilirsiniz.</p>
         </div>
         <button id="btn-clear-sources" class="btn btn-ghost btn-sm" disabled>Listeyi Temizle</button>
       </div>
@@ -131,7 +127,7 @@
             Mevcut görsel listesini değiştir
           </label>
           <p class="micro-note">
-            Panodaki tüm pinler (alt bölümler dahil) <code>/originals/</code> kalitesinde çekilir.
+            Herkese açık panodaki tüm pinler (alt bölümler dahil) <code>/originals/</code> yüksek çözünürlüğünde indirilir.
           </p>
         </div>
 
@@ -156,125 +152,95 @@
         <div class="section-title">
           <h3>Görseller</h3>
           <span class="badge" id="source-count-badge">0</span>
+          <span class="micro-inline" id="source-role-summary"></span>
         </div>
-        <button id="btn-go-step-2" class="btn btn-primary" disabled>
-          Şekilleri Ayır →
-        </button>
+        <div class="bar-actions flex-wrap">
+          <div id="source-bulk-actions" class="bar-actions hidden">
+            <button id="btn-role-auto" class="btn btn-ghost btn-sm" title="Algılanan çoklu sayfaları ayır, tekilleri temizle">Otomatik</button>
+            <button id="btn-role-all-split" class="btn btn-ghost btn-sm">Tümünü Ayır</button>
+            <button id="btn-role-all-sheet" class="btn btn-ghost btn-sm">Hepsi Tam Sayfa</button>
+          </div>
+          <button id="btn-process" class="btn btn-primary" disabled>
+            Stickerları Hazırla →
+          </button>
+        </div>
       </div>
 
-      <div id="source-grid" class="thumb-grid">
-        <div class="empty-state">Henüz görsel eklenmedi. Pinterest pano bağlantısı girin veya görsel yükleyin.</div>
+      <div id="source-grid" class="source-grid">
+        <div class="empty-state">Henüz görsel eklenmedi. Pinterest pano bağlantısı girin veya cihazınızdan görsel yükleyin.</div>
       </div>
     </section>
 
-    <!-- STEP 2: SELECT MULTI-SHEETS & CLASSIFY INTO 3 CATEGORIES (BEFORE BG REMOVAL) -->
+    <!-- STEP 2: UNIFIED STICKER STUDIO (SPLIT + CLEAN + CATEGORY + BRUSH/WAND/AI/CROP) -->
     <section id="panel-2" class="panel">
       <div class="panel-head">
         <div>
-          <h2>Tam Sayfaları Seç &amp; Şekilleri Ayır</h2>
-          <p class="hint">Çoklu sayfalardan ayıklanacakları belirleyin, ardından <strong>Unique</strong>, <strong>Dörtgen</strong> ve <strong>Tam Sayfa</strong> gruplarını onaylayın.</p>
-        </div>
-        <button class="btn btn-ghost btn-sm" data-goto="1">← Pinlere Dön</button>
-      </div>
-
-      <!-- 2A: Multi-sticker sheet selection -->
-      <div class="card sheet-select-card" id="sheet-select-card">
-        <div class="collector-head">
-          <div>
-            <h3 class="m-0">Çoklu Sticker Sayfaları <span class="badge" id="detected-sheet-count">0</span></h3>
-            <p class="micro-note m-0" id="sheet-select-hint">Taranıyor… İşaretli sayfalar parçalara ayrılır, diğerleri <strong>Tam Sayfa</strong> kalır.</p>
-          </div>
-          <div class="bar-actions flex-wrap">
-            <div class="num-field">
-              <span>Min. px²</span>
-              <input id="opt-min-area" type="number" min="100" max="20000" step="100" value="1200" />
-            </div>
-            <button id="btn-rescan-sheets" class="btn btn-ghost btn-sm">Yeniden Tara</button>
-            <button id="btn-sheets-all-extract" class="btn btn-ghost btn-sm">Tümünü Ayıkla</button>
-            <button id="btn-sheets-all-keep" class="btn btn-ghost btn-sm">Hepsi Tam Sayfa</button>
-            <button id="btn-split" class="btn btn-primary btn-sm">Seçime Göre Ayır →</button>
-          </div>
-        </div>
-        <div id="detected-sheets-grid" class="detected-sheets-grid">
-          <div class="empty-state compact">Çoklu sticker sayfaları taranıyor…</div>
-        </div>
-      </div>
-
-      <!-- 2B: 3-Category review -->
-      <div class="section-bar">
-        <div class="filter-bar">
-          <button class="filter-chip active" data-filter="split">Tümü (<span id="cnt-all">0</span>)</button>
-          <button class="filter-chip" data-filter="unique">Unique (<span id="cnt-unique">0</span>)</button>
-          <button class="filter-chip" data-filter="rect">Dörtgen (<span id="cnt-rect">0</span>)</button>
-          <button class="filter-chip" data-filter="sheet">Tam Sayfa (<span id="cnt-sheet">0</span>)</button>
-          <button class="filter-chip" data-filter="excluded">Hariç (<span id="cnt-excluded">0</span>)</button>
+          <h2>2. Sticker Atölyesi</h2>
+          <p class="hint">Tüm stickerlar ayıklanıp arka planı temizlenmiş halde hazır. Kategoriyi değiştirin, istenmeyeni hariç tutun veya <strong>Düzenle</strong> ile fırça, sihirli değnek ve AI ile ince ayar yapın.</p>
         </div>
         <div class="bar-actions">
-          <button id="btn-select-all" class="btn btn-ghost btn-sm">Tümünü Dahil Et</button>
+          <button class="btn btn-ghost btn-sm" data-goto="1">← Görsellere Dön</button>
           <button id="btn-go-step-3" class="btn btn-primary" disabled>
-            Onayla &amp; Temizle →
+            Baskı Sayfalarına Geç →
           </button>
+        </div>
+      </div>
+
+      <!-- Studio Toolbar -->
+      <div class="card studio-toolbar">
+        <div class="toolbar-row">
+          <div class="view-switch" role="group" aria-label="Görünüm modu">
+            <button type="button" class="view-btn active" data-view="category">Kategoriye Göre</button>
+            <button type="button" class="view-btn" data-view="source">Sayfaya Göre</button>
+          </div>
+
+          <div class="filter-bar" id="studio-filter-bar">
+            <button class="filter-chip active" data-filter="all">Tümü (<span id="cnt-all">0</span>)</button>
+            <button class="filter-chip" data-filter="unique"><span class="dot unique"></span> Unique (<span id="cnt-unique">0</span>)</button>
+            <button class="filter-chip" data-filter="rect"><span class="dot rect"></span> Dörtgen (<span id="cnt-rect">0</span>)</button>
+            <button class="filter-chip" data-filter="sheet"><span class="dot sheet"></span> Tam Sayfa (<span id="cnt-sheet">0</span>)</button>
+            <button class="filter-chip" data-filter="excluded">Hariç (<span id="cnt-excluded">0</span>)</button>
+          </div>
+
+          <div class="bar-actions flex-wrap toolbar-right">
+            <details class="quick-opts">
+              <summary class="btn btn-ghost btn-sm">⚙ Ayarlar</summary>
+              <div class="quick-opts-pop">
+                <div class="num-field">
+                  <span>Tolerans</span>
+                  <input id="opt-bg-tol" type="number" min="4" max="60" step="1" value="20" />
+                </div>
+                <div class="num-field">
+                  <span>Min. px²</span>
+                  <input id="opt-min-area" type="number" min="200" max="20000" step="100" value="1200" />
+                </div>
+                <label class="inline-check m-0">
+                  <input id="opt-preserve-alpha" type="checkbox" checked />
+                  Şeffaflığı koru
+                </label>
+                <button id="btn-reprocess-all" class="btn btn-primary btn-sm full-w mt-8">Tümünü Yeniden İşle</button>
+              </div>
+            </details>
+            <button id="btn-select-all" class="btn btn-ghost btn-sm">Tümünü Dahil Et</button>
+          </div>
         </div>
       </div>
 
       <div id="suspect-box" class="alert-box hidden"></div>
 
-      <div id="sticker-review-container">
-        <div class="empty-state">Yukarıdan çoklu sayfaları seçip "Seçime Göre Ayır →" düğmesine basın.</div>
+      <div id="studio-container">
+        <div class="empty-state">Adım 1'den görselleri ekleyip "Stickerları Hazırla →" düğmesine basın.</div>
       </div>
     </section>
 
-    <!-- STEP 3: CLEAN BACKGROUNDS (USING CONFIRMED CLASSIFICATION) -->
+    <!-- STEP 3: PRINT LAYOUT & EXPORT -->
     <section id="panel-3" class="panel">
       <div class="panel-head">
         <div>
-          <h2>Arka Planı Temizle</h2>
-          <p class="hint"><strong>Unique</strong> görsellerin arka planı temizlenir, <strong>Dörtgen</strong> ve <strong>Tam Sayfa</strong> görsellerin içi korunur.</p>
+          <h2>3. Baskı Sayfaları &amp; İndir</h2>
+          <p class="hint">Her kategori için cm boyutunu, kağıt türünü ve şeffaf/beyaz arka planı belirleyip baskıya hazır sayfaları indirin.</p>
         </div>
-        <button class="btn btn-ghost btn-sm" data-goto="2">← Şekillere Dön</button>
-      </div>
-
-      <div class="card controls-card">
-        <div class="controls-row">
-          <label class="toggle-chip">
-            <input id="opt-remove-bg" type="checkbox" checked />
-            Arka planı temizle
-          </label>
-          <label class="toggle-chip">
-            <input id="opt-preserve-alpha" type="checkbox" checked />
-            Mevcut şeffaflığı koru
-          </label>
-          <div class="num-field">
-            <span>Tolerans</span>
-            <input id="opt-bg-tol" type="number" min="4" max="60" step="1" value="20" />
-          </div>
-          <button id="btn-clean" class="btn btn-primary btn-sm">Yeniden Temizle</button>
-        </div>
-      </div>
-
-      <div class="section-bar">
-        <div class="section-title">
-          <h3>Hazır Stickerlar</h3>
-          <span class="badge" id="cleaned-count-badge">0</span>
-        </div>
-        <button id="btn-go-step-4" class="btn btn-primary" disabled>
-          Kağıda Yerleştir →
-        </button>
-      </div>
-
-      <div id="cleaned-grid" class="sticker-grid">
-        <div class="empty-state">Arka planları temizlemek için "Yeniden Temizle" düğmesine basın.</div>
-      </div>
-    </section>
-
-    <!-- STEP 4: LAYOUT & EXPORT -->
-    <section id="panel-4" class="panel">
-      <div class="panel-head">
-        <div>
-          <h2>Kağıda Yerleştir &amp; İndir</h2>
-          <p class="hint">Her kategori için cm boyutunu, kağıt türünü ve şeffaf/beyaz arka planı belirleyin.</p>
-        </div>
-        <button class="btn btn-ghost btn-sm" data-goto="3">← Temizlemeye Dön</button>
+        <button class="btn btn-ghost btn-sm" data-goto="2">← Atölyeye Dön</button>
       </div>
 
       <div class="layout-split">
@@ -429,7 +395,7 @@
     </section>
   </main>
 
-  <!-- Zoom Modal -->
+  <!-- Zoom Modal (Print Page Preview) -->
   <div id="modal" class="modal hidden" role="dialog" aria-modal="true">
     <div class="modal-backdrop"></div>
     <div class="modal-content">
@@ -446,13 +412,13 @@
     </div>
   </div>
 
-  <!-- Per-Sticker Fine-Tune Modal -->
+  <!-- Interactive Sticker Editor Modal (Sliders + Local AI + Magic Wand + Restore/Erase Brush) -->
   <div id="tune-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="tune-modal-title">
     <div class="modal-backdrop" data-tune-close></div>
     <div class="modal-content tune-modal-content">
       <div class="modal-head">
         <div class="tune-head-left">
-          <span id="tune-modal-title">Sticker İnce Ayar</span>
+          <span id="tune-modal-title">Sticker Düzenleyici</span>
           <span id="tune-dims" class="badge"></span>
         </div>
         <button id="tune-close" class="btn btn-ghost btn-sm" data-tune-close>Kapat ×</button>
@@ -460,12 +426,42 @@
 
       <div class="tune-body">
         <div class="tune-preview-col">
+          <!-- Interactive Canvas Tool Strip -->
+          <div class="editor-tools" role="group" aria-label="Düzenleme araçları">
+            <button type="button" class="tool-btn active" data-tool="view" title="Yalnızca önizle">İncele</button>
+            <button type="button" class="tool-btn" data-tool="wand" title="Tıklanan arka plan rengini/puantiyeyi sil">Sihirli Değnek</button>
+            <button type="button" class="tool-btn" data-tool="restore" title="Kesilen ayağı/kanadı geri boya">Geri Getir</button>
+            <button type="button" class="tool-btn" data-tool="erase" title="Kalan lekeyi sil">Silgi</button>
+          </div>
+
+          <!-- Context sub-bar for Wand or Brush -->
+          <div id="tool-subbar" class="tool-subbar hidden">
+            <div id="wand-opts" class="tool-sub-inner hidden">
+              <label class="inline-check m-0">
+                <input id="wand-global" type="checkbox" />
+                Aynı rengin tümünü sil (puantiye için)
+              </label>
+              <button type="button" id="wand-undo" class="btn btn-ghost btn-sm">Değnek Geri Al</button>
+            </div>
+            <div id="brush-opts" class="tool-sub-inner hidden">
+              <span class="micro-inline">Fırça:</span>
+              <input id="brush-size" type="range" min="4" max="42" step="2" value="16" />
+              <span id="brush-size-val" class="slider-val">16 px</span>
+              <button type="button" id="brush-clear" class="btn btn-ghost btn-sm">Boyamayı Temizle</button>
+            </div>
+          </div>
+
           <div id="tune-stage" class="tune-stage checker">
-            <img id="tune-img" alt="Sticker önizleme" />
+            <div class="canvas-wrap" id="tune-canvas-wrap">
+              <img id="tune-img" alt="Sticker önizleme" draggable="false" />
+              <canvas id="tune-canvas" class="tune-canvas"></canvas>
+            </div>
             <span id="tune-loading" class="tune-loading hidden">Güncelleniyor…</span>
           </div>
+
           <div class="tune-preview-bar">
             <button type="button" id="tune-compare-btn" class="btn btn-ghost btn-sm">Orijinali Gör</button>
+            <span id="tool-tip-text" class="micro-inline">Slider veya araç seçin</span>
             <label class="toggle-chip compact-chip">
               <input id="tune-checker" type="checkbox" checked />
               Izgara
@@ -474,6 +470,15 @@
         </div>
 
         <div class="tune-controls-col">
+          <!-- Local AI toggle card -->
+          <label class="ai-card" id="tune-ai-card">
+            <input id="tune-use-ai" type="checkbox" />
+            <div>
+              <strong>✨ Yerel AI ile Kes (u2netp)</strong>
+              <div class="slider-hint">Desenli / puantiyeli / fotoğrafik arka planlar için (0 token, yerel)</div>
+            </div>
+          </label>
+
           <div class="slider-group">
             <div class="slider-head">
               <label for="tune-tol">Arka Plan Toleransı</label>
@@ -489,7 +494,7 @@
               <span class="slider-val" id="tune-edge-val">0 px</span>
             </div>
             <input id="tune-edge" type="range" min="-8" max="14" step="1" value="0" />
-            <div class="slider-hint">Artı (+): kesilen ayak/kanat kenarlarını geri getirir · Eksi (-): fazlalığı kırpar</div>
+            <div class="slider-hint">Artı (+): kesilen uzuv kenarlarını geri getirir · Eksi (-): fazlalığı kırpar</div>
           </div>
 
           <div class="slider-group">
@@ -507,7 +512,7 @@
               <span class="slider-val" id="tune-crop-val">0%</span>
             </div>
             <input id="tune-crop" type="range" min="0" max="30" step="2" value="0" />
-            <div class="slider-hint">Çoklu sayfada kenardan kesilen uzuvları geri almak için alanı genişletin</div>
+            <div class="slider-hint">Çoklu sayfada kutu kenarından kesilen uzuvları geri çeker</div>
           </div>
 
           <div class="tune-toggles">
@@ -528,6 +533,42 @@
         <div class="bar-actions">
           <button type="button" class="btn btn-ghost btn-sm" data-tune-close>İptal</button>
           <button type="button" id="tune-save" class="btn btn-primary btn-sm">Kaydet &amp; Uygula</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Manual Box Crop Modal (Cut any sticker out of a source page by dragging a rectangle) -->
+  <div id="crop-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="crop-modal-title">
+    <div class="modal-backdrop" data-crop-close></div>
+    <div class="modal-content crop-modal-content">
+      <div class="modal-head">
+        <div>
+          <span id="crop-modal-title">Sayfadan Manuel Sticker Kes</span>
+          <span class="micro-inline" style="margin-left:8px">Görsel üzerinde dikdörtgen çizin</span>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-crop-close>Kapat ×</button>
+      </div>
+      <div class="crop-body">
+        <div class="crop-stage" id="crop-stage">
+          <div class="crop-wrap" id="crop-wrap">
+            <img id="crop-img" alt="Kaynak sayfa" draggable="false" />
+            <div id="crop-rect" class="crop-rect hidden"></div>
+          </div>
+        </div>
+      </div>
+      <div class="tune-foot">
+        <div class="bar-actions flex-wrap">
+          <span class="micro-inline">Arka plan kesimi:</span>
+          <select id="crop-bg-mode" style="width:auto;padding:6px 10px;font-size:0.82rem;">
+            <option value="auto" selected>Otomatik Temizle</option>
+            <option value="ai">✨ Yerel AI ile Kes</option>
+            <option value="raw">Ham Dörtgen (Silme)</option>
+          </select>
+        </div>
+        <div class="bar-actions">
+          <button type="button" class="btn btn-ghost btn-sm" data-crop-close>Kapat</button>
+          <button type="button" id="crop-add-btn" class="btn btn-primary btn-sm" disabled>Sticker Olarak Ekle</button>
         </div>
       </div>
     </div>

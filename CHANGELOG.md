@@ -4,6 +4,21 @@ Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini taki
 
 ## [Unreleased]
 
+## [2.0.0] — 2026-12-29
+### Değiştirildi
+- **3 Adımlı Sadeleştirilmiş Stüdyo Akışı:** Eski 4 adımlı (2A/2B/3 tekrarına düşen) yapı; **1. Görselleri Topla (sayfa rolü seçimiyle)** → **2. Sticker Atölyesi (tek birleşik şeffaf kontrol + düzenleyici)** → **3. Baskı Sayfaları** olarak yeniden tasarlandı.
+- **Çok Renkli & Desenli Arka Plan Ayırma Motoru:** `opencv-python-headless` ve çoklu çeyrek palet kümelemesi (`_general_split_patterned_bg_boxes`) ile puantiyeli, çizgili, kareli ve ince çerçeveli çoklu sticker sayfalarının ayrımı büyük ölçüde güçlendirildi.
+
+### Eklendi
+- **Yerel AI Segmentasyon (`u2netp` ONNX — 0 Token):** `onnxruntime` üzerinden tamamen yerel çalışan ~4.4 MB `u2netp` modeli eklendi (`Dockerfile` içine ön yüklemeli). Desenli/karmaşık arka planlarda tek tıkla **✨ Yerel AI ile Kes** ve **✨ AI Ayır** desteği sağlandı.
+- **Gelişmiş İnteraktif Sticker Düzenleyici (`#tune-modal`):**
+  - **Sihirli Değnek:** Görselde tıklanan arka plan rengini bölgesel veya tüm görselde (puantiye/nokta temizliği için) tek tıkla silme.
+  - **Geri Getir / Sil Fırçası:** HTML5 Canvas üzerinde yeşil fırça ile kesilen ince ayak/kanatları ham görselden geri boyama, kırmızı fırça ile kalan lekeleri silme.
+- **Sayfaya Göre Gruplu Görünüm & Manuel Kutuyla Sticker Kesme (`#crop-modal`):**
+  - Atölyede kaynak sayfa bazında gruplama; tek tıkla **✂ Kutuyla Kes**, **✨ AI Ayır**, **Yeniden Ayır** ve **Tam Sayfa Yap** aksiyonları.
+  - Herhangi bir kaynak sayfa üzerinde dikdörtgen çizerek yeni sticker ekleme (`POST /api/manual-crop`).
+- **Otomatik Oturum Temizliği:** `webapp/sessions/` klasöründeki eski/boş geçici oturumları otomatik temizleyen zaman aşımı mekanizması (`cleanup_old_sessions`) eklendi.
+
 ## [1.2.0] — 2026-12-29
 ### İyileştirildi
 - **İnce Uzuv ve Pastel Detay Koruması** ([`4f00f34`](https://github.com/furkandur/sticky-studio/commit/4f00f34)):

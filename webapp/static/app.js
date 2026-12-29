@@ -1,24 +1,35 @@
+/* Sticky Studio 2.0 — Clean 3-Step Studio Controller */
+
 const state = {
   sessionId: null,
-  sources: [],
-  detectedSheets: [],      // [{ name, w, h, estimated_count, url }]
-  extractSheetSet: new Set(), // source names user wants to SPLIT (unchecked => Tam Sayfa 'sheet')
-  splitItems: [],
-  splitOverrides: {}, // { [id]: { include: bool, rule: "rect"|"unique"|"sheet" } }
-  cleanedStickers: [],
-  cleanOverrides: {}, // { [id]: { include: bool, rule: "rect"|"unique"|"sheet" } }
-  tuneOverrides: {},  // { [id]: { bg_tolerance, edge_adjust, min_speck_pct, fill_holes, raw_mode, crop_expand } }
-  filter: "split",
+  aiAvailable: false,
+  sources: [],        // [{ name, w, h, url, is_multi, estimated_count, default_mode }]
+  sourceModes: {},    // { [name]: "split" | "single" | "sheet" | "ai" }
+  stickers: [],       // [{ id, idx, source, rule, keep_alpha, has_src_box, tuned, tune, include, w, h, url }]
+  viewMode: "category", // "category" | "source"
+  filter: "all",        // "all" | "unique" | "rect" | "sheet" | "excluded"
   pages: [],
 };
 
 const tuneState = {
   id: null,
+  tool: "view",       // "view" | "wand" | "restore" | "erase"
   showRaw: false,
   previewUrl: "",
   rawUrl: "",
+  wandOps: [],
+  hasBrush: false,
+  drawing: false,
   timer: null,
   reqSeq: 0,
+};
+
+const cropState = {
+  source: null,
+  dragging: false,
+  startX: 0,
+  startY: 0,
+  box: null, // [x0, y0, x1, y1] normalized 0..1
 };
 
 const $ = (id) => document.getElementById(id);
@@ -38,6 +49,12 @@ function showStatus(text, kind = "success") {
   $("status-text").textContent = text;
 }
 
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[c]));
+}
+
 function gotoStep(n) {
   document.querySelectorAll(".panel").forEach((p) => p.classList.remove("active"));
   document.querySelectorAll(".step-pill").forEach((b) => b.classList.remove("active"));
@@ -52,146 +69,189 @@ async function apiJson(url, opts = {}) {
     ...opts,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status}`);
-  }
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
 }
 
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-  }[c]));
+/* ── Theme Toggle (Auto System + Single-Icon Manual Toggle) ──────── */
+
+function getEffectiveTheme() {
+  const attr = document.documentElement.dataset.theme;
+  if (attr === "light" || attr === "dark") return attr;
+  return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
+    ? "dark"
+    : "light";
+}
+
+function updateThemeButtonA11y() {
+  const btn = $("btn-theme-toggle");
+  if (!btn) return;
+  const active = getEffectiveTheme();
+  const label = active === "dark"
+    ? "Koyu tema aktif — Açık temaya geç"
+    : "Açık tema aktif — Koyu temaya geç";
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
+}
+
+function initThemeSwitcher() {
+  const btn = $("btn-theme-toggle");
+  if (!btn) return;
+  try {
+    const saved = localStorage.getItem("sticky-theme");
+    if (saved === "light" || saved === "dark") {
+      document.documentElement.dataset.theme = saved;
+    } else {
+      delete document.documentElement.dataset.theme;
+    }
+  } catch (e) {}
+  updateThemeButtonA11y();
+  btn.addEventListener("click", () => {
+    const next = getEffectiveTheme() === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem("sticky-theme", next); } catch (e) {}
+    updateThemeButtonA11y();
+  });
+  if (window.matchMedia) {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    if (mq.addEventListener) {
+      mq.addEventListener("change", () => {
+        if (!document.documentElement.dataset.theme) updateThemeButtonA11y();
+      });
+    }
+  }
+}
+
+/* ── Step 1: Sources & Per-Source Mode Selection ─────────────────── */
+
+function getSourceMode(src) {
+  return state.sourceModes[src.name] || src.default_mode || (src.is_multi ? "split" : "single");
+}
+
+function updateSourceSummary() {
+  const n = state.sources.length;
+  $("source-count-badge").textContent = n;
+  $("pill-count-1").textContent = n;
+  $("btn-clear-sources").disabled = n === 0;
+  $("btn-process").disabled = n === 0;
+  $("source-bulk-actions").classList.toggle("hidden", n === 0);
+
+  if (!n) {
+    $("source-role-summary").textContent = "";
+    return;
+  }
+  let splitC = 0, sheetC = 0, singleC = 0;
+  state.sources.forEach((s) => {
+    const m = getSourceMode(s);
+    if (m === "sheet") sheetC++;
+    else if (m === "single") singleC++;
+    else splitC++;
+  });
+  $("source-role-summary").textContent =
+    `${splitC} çoklu ayır · ${singleC} tekil · ${sheetC} tam sayfa`;
 }
 
 function renderSources() {
   const grid = $("source-grid");
-  $("source-count-badge").textContent = state.sources.length;
-  $("btn-clear-sources").disabled = state.sources.length === 0;
-  $("btn-go-step-2").disabled = state.sources.length === 0;
+  updateSourceSummary();
 
   if (!state.sources.length) {
-    grid.innerHTML = `<div class="empty-state">Henüz görsel eklenmedi. Bir Pinterest pano bağlantısı girin veya bilgisayarınızdan görsel yükleyin.</div>`;
+    grid.innerHTML = `<div class="empty-state">Henüz görsel eklenmedi. Pinterest pano bağlantısı girin veya cihazınızdan görsel yükleyin.</div>`;
     return;
   }
 
-  grid.innerHTML = state.sources.map((s) => `
-    <div class="src-card">
-      <img src="${s.url}" alt="${escapeHtml(s.name)}" loading="lazy" />
-      <button class="src-del" data-del="${escapeHtml(s.name)}" title="Kaldır">×</button>
-      <div class="src-meta" title="${escapeHtml(s.name)}">${s.w}×${s.h} · ${escapeHtml(s.name)}</div>
-    </div>
-  `).join("");
+  grid.innerHTML = state.sources.map((s) => {
+    const mode = getSourceMode(s);
+    const badge = s.is_multi
+      ? `<span class="src-badge multi">Çoklu ~${s.estimated_count}</span>`
+      : `<span class="src-badge">Tekil</span>`;
+    return `
+      <div class="src-card mode-${mode}" data-src-name="${escapeHtml(s.name)}">
+        <div class="src-img-wrap">
+          <img src="${s.url}" alt="${escapeHtml(s.name)}" loading="lazy" />
+          ${badge}
+          <button class="src-del" data-del="${escapeHtml(s.name)}" title="Kaldır">×</button>
+        </div>
+        <div class="src-foot">
+          <select class="src-mode-select" data-mode-src="${escapeHtml(s.name)}" aria-label="İşlem türü">
+            <option value="split" ${mode === "split" ? "selected" : ""}>Parçalara Ayır</option>
+            <option value="single" ${mode === "single" ? "selected" : ""}>Tekil Temizle</option>
+            <option value="sheet" ${mode === "sheet" ? "selected" : ""}>Tam Sayfa Kalsın</option>
+            ${state.aiAvailable ? `<option value="ai" ${mode === "ai" ? "selected" : ""}>✨ AI ile Ayır</option>` : ""}
+          </select>
+          <div class="src-meta" title="${escapeHtml(s.name)}">${s.w}×${s.h} · ${escapeHtml(s.name)}</div>
+        </div>
+      </div>
+    `;
+  }).join("");
 
   grid.querySelectorAll(".src-del").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const name = btn.dataset.del;
       try {
-        const res = await apiJson("/api/delete-source", {
+        await apiJson("/api/delete-source", {
           method: "POST",
           body: JSON.stringify({ session_id: state.sessionId, name }),
         });
-        state.sources = res.sources;
-        if (!state.sources.length) {
-          renderSources();
-          return;
-        }
+        state.sources = state.sources.filter((x) => x.name !== name);
+        delete state.sourceModes[name];
         const card = btn.closest(".src-card");
         if (card) card.remove();
-        $("source-count-badge").textContent = state.sources.length;
-        $("btn-clear-sources").disabled = false;
-        $("btn-go-step-2").disabled = false;
+        if (!state.sources.length) renderSources();
+        else updateSourceSummary();
       } catch (err) {
         showStatus(err.message, "error");
       }
     });
   });
-}
 
-function effectiveSplit(st) {
-  const ov = state.splitOverrides[st.id] || {};
-  return {
-    ...st,
-    include: ov.include !== undefined ? ov.include : st.include,
-    rule: ov.rule || st.rule,
-  };
-}
-
-function updateDetectedSheetsHint() {
-  const cnt = state.detectedSheets.length;
-  $("detected-sheet-count").textContent = cnt;
-  if (!cnt) {
-    $("sheet-select-hint").innerHTML = "Çoklu sticker sayfası tespit edilmedi; tüm görseller tekil olarak sınıflandırılabilir.";
-    return;
-  }
-  const extractCnt = state.detectedSheets.filter((s) => state.extractSheetSet.has(s.name)).length;
-  const keepCnt = cnt - extractCnt;
-  $("sheet-select-hint").innerHTML =
-    `<strong>${extractCnt}</strong> sayfa parçalara ayrılacak, <strong>${keepCnt}</strong> sayfa <strong>Tam Sayfa</strong> kalacak. Değiştirmek için kartlara tıklayın.`;
-}
-
-function renderDetectedSheets() {
-  const grid = $("detected-sheets-grid");
-  const prevScroll = grid.scrollTop;
-  const cnt = state.detectedSheets.length;
-  updateDetectedSheetsHint();
-
-  if (!cnt) {
-    grid.innerHTML = `<div class="empty-state compact">Çoklu sticker sayfası bulunmadı. "Seçime Göre Ayır →" ile devam edebilirsiniz.</div>`;
-    return;
-  }
-
-  grid.innerHTML = state.detectedSheets.map((s) => {
-    const willExtract = state.extractSheetSet.has(s.name);
-    return `
-      <div class="ds-card ${willExtract ? "" : "keep-sheet"}" data-sheet="${escapeHtml(s.name)}" title="Tıklayarak Ayıkla / Tam Sayfa değiştirin">
-        <div class="ds-img-wrap">
-          <img src="${s.url}" alt="${escapeHtml(s.name)}" loading="lazy" />
-          <span class="ds-count-tag">~${s.estimated_count} parça</span>
-        </div>
-        <div class="ds-foot">${willExtract ? "✓ Ayıkla (Parçalara Böl)" : "Tam Sayfa Kalsın"}</div>
-      </div>
-    `;
-  }).join("");
-
-  grid.querySelectorAll(".ds-card").forEach((card) => {
-    card.addEventListener("click", () => {
-      const name = card.dataset.sheet;
-      const nowExtract = !state.extractSheetSet.has(name);
-      if (nowExtract) state.extractSheetSet.add(name);
-      else state.extractSheetSet.delete(name);
-      // Update card in-place so scroll position NEVER resets!
-      card.classList.toggle("keep-sheet", !nowExtract);
-      const foot = card.querySelector(".ds-foot");
-      if (foot) foot.textContent = nowExtract ? "✓ Ayıkla (Parçalara Böl)" : "Tam Sayfa Kalsın";
-      updateDetectedSheetsHint();
+  grid.querySelectorAll("[data-mode-src]").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      const name = sel.dataset.modeSrc;
+      state.sourceModes[name] = sel.value;
+      // Update card class IN-PLACE (0px scroll jump!)
+      const card = sel.closest(".src-card");
+      if (card) card.className = `src-card mode-${sel.value}`;
+      updateSourceSummary();
     });
   });
-
-  grid.scrollTop = prevScroll;
 }
 
-async function runDetectSheets() {
-  showBusy("Çoklu sticker sayfaları tespit ediliyor…");
+async function analyzeSources() {
+  if (!state.sources.length) return;
   try {
-    const data = await apiJson("/api/detect-sheets", {
+    const data = await apiJson("/api/analyze-sources", {
       method: "POST",
       body: JSON.stringify({
         session_id: state.sessionId,
         min_area: parseInt($("opt-min-area").value, 10) || 1200,
       }),
     });
-    state.detectedSheets = data.sheets || [];
-    state.extractSheetSet = new Set(state.detectedSheets.map((s) => s.name));
-    renderDetectedSheets();
-    if (!state.detectedSheets.length) {
-      await runSplit();
-    } else {
-      showStatus(
-        `${state.detectedSheets.length} çoklu sticker sayfası tespit edildi. Ayıklamak istemediklerinizi "Tam Sayfa Kalsın" yapıp "Seçime Göre Ayır →" deyin.`,
-        "success"
-      );
-    }
+    state.sources = data.sources || [];
+    state.sources.forEach((s) => {
+      if (!state.sourceModes[s.name]) {
+        state.sourceModes[s.name] = s.default_mode;
+      }
+    });
+    renderSources();
+  } catch (err) {
+    renderSources();
+  }
+}
+
+async function uploadFiles(fileList) {
+  const files = Array.from(fileList || []).filter((f) => f.type.startsWith("image/"));
+  if (!files.length) return;
+  showBusy(`${files.length} görsel yükleniyor ve analiz ediliyor…`);
+  try {
+    const fd = new FormData();
+    files.forEach((f) => fd.append("files", f, f.name));
+    const res = await fetch(`/api/upload/${state.sessionId}`, { method: "POST", body: fd });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "Yükleme hatası");
+    state.sources = data.sources || [];
+    await analyzeSources();
+    showStatus(`${data.saved} görsel yüklendi ve otomatik sınıflandırıldı.`, "success");
   } catch (err) {
     showStatus(err.message, "error");
   } finally {
@@ -199,17 +259,59 @@ async function runDetectSheets() {
   }
 }
 
-function updateSplitCounts() {
+async function runProcessAll() {
+  if (!state.sources.length) return;
+  showBusy("Stickerlar ayıklanıyor ve arka planları temizleniyor…");
+  try {
+    const modes = {};
+    state.sources.forEach((s) => { modes[s.name] = getSourceMode(s); });
+    const data = await apiJson("/api/process", {
+      method: "POST",
+      body: JSON.stringify({
+        session_id: state.sessionId,
+        source_modes: modes,
+        min_area: parseInt($("opt-min-area").value, 10) || 1200,
+        bg_tolerance: parseFloat($("opt-bg-tol").value) || 20,
+        preserve_alpha: $("opt-preserve-alpha").checked,
+        remove_bg: true,
+      }),
+    });
+    state.stickers = data.stickers || [];
+    state.pages = [];
+    renderStudio();
+    renderPages();
+    const sbox = $("suspect-box");
+    if (data.suspect_sources && data.suspect_sources.length) {
+      const names = data.suspect_sources.map((x) => escapeHtml(x.source)).join(", ");
+      sbox.innerHTML = `<strong>Kontrol önerilen (${data.suspect_sources.length}):</strong> ${names} — "Sayfaya Göre" görünümünden AI Ayır veya Kutuyla Kes kullanabilirsiniz.`;
+      sbox.classList.remove("hidden");
+    } else {
+      sbox.classList.add("hidden");
+    }
+    gotoStep(2);
+    showStatus(
+      `${data.source_count} görselden ${state.stickers.length} hazır sticker oluşturuldu (Unique: ${data.unique_count}, Dörtgen: ${data.rect_count}, Tam Sayfa: ${data.sheet_count}).`,
+      "success"
+    );
+  } catch (err) {
+    showStatus(err.message, "error");
+  } finally {
+    hideBusy();
+  }
+}
+
+/* ── Step 2: Unified Studio Rendering (Zero Scroll Jump!) ────────── */
+
+function updateStudioCounts() {
   let inc = 0, u = 0, r = 0, sh = 0, ex = 0;
-  state.splitItems.forEach((raw) => {
-    const s = effectiveSplit(raw);
+  state.stickers.forEach((s) => {
     if (!s.include) { ex++; return; }
     inc++;
     if (s.rule === "rect") r++;
     else if (s.rule === "sheet") sh++;
     else u++;
   });
-  $("cnt-all").textContent = state.splitItems.length;
+  $("cnt-all").textContent = inc;
   $("cnt-unique").textContent = u;
   $("cnt-rect").textContent = r;
   $("cnt-sheet").textContent = sh;
@@ -218,318 +320,248 @@ function updateSplitCounts() {
   $("btn-go-step-3").disabled = inc === 0;
 }
 
-function stickerCardHtml(s) {
+function stickerCardHtml(s, cacheTs) {
   return `
-    <div class="st-card rule-${s.rule} ${s.include ? "" : "excluded"}" data-id="${s.id}">
-      <div class="st-img-wrap checker" data-toggle-inc="${s.id}" title="${s.include ? "Hariç tutmak için tıklayın" : "Tekrar dahil etmek için tıklayın"}">
+    <div class="st-card rule-${s.rule} ${s.include ? "" : "excluded"}" data-id="${escapeHtml(s.id)}">
+      <div class="st-img-wrap checker" data-toggle-inc="${escapeHtml(s.id)}" title="${s.include ? "Hariç tutmak için tıklayın" : "Tekrar dahil etmek için tıklayın"}">
         <span class="st-check">${s.include ? "✓" : ""}</span>
-        <img src="${s.url}" alt="${escapeHtml(s.source)}" loading="lazy" />
+        <img src="${s.url}?t=${cacheTs}" alt="${escapeHtml(s.source)}" loading="lazy" />
       </div>
       <div class="st-foot">
-        <select class="rule-select ${s.rule}" data-rule-select="${s.id}" aria-label="Kategori">
+        <select class="rule-select ${s.rule}" data-rule-select="${escapeHtml(s.id)}" aria-label="Kategori">
           <option value="unique" ${s.rule === "unique" ? "selected" : ""}>Unique</option>
           <option value="rect" ${s.rule === "rect" ? "selected" : ""}>Dörtgen</option>
           <option value="sheet" ${s.rule === "sheet" ? "selected" : ""}>Tam Sayfa</option>
         </select>
-        <span class="st-dims">${s.w}×${s.h}</span>
+        <button type="button" class="tune-trigger ${s.tuned ? "tuned" : ""}" data-tune-id="${escapeHtml(s.id)}" title="Fırça, Sihirli Değnek, AI ve Slider ile düzenle">
+          Düzenle
+        </button>
       </div>
     </div>
   `;
 }
 
-function updateGroupBadges() {
-  const box = $("sticker-review-container");
-  const groups = {
-    "unique-group": "Unique sticker yok.",
-    "rect-group": "Dörtgen sticker yok.",
-    "sheet-group": "Tam Sayfa öğe yok.",
-    "excluded-group": "Hariç tutulan öğe yok.",
-  };
-  Object.entries(groups).forEach(([cls, emptyMsg]) => {
-    const grp = box.querySelector(`.${cls}`);
-    if (!grp) return;
-    const body = grp.querySelector(".review-group-body");
-    const cards = body ? body.querySelectorAll(".st-card") : [];
-    const badge = grp.querySelector(".review-group-title .badge");
-    if (badge) badge.textContent = cards.length;
-    if (body) {
-      const existingEmpty = body.querySelector(".empty-state");
-      if (cards.length === 0 && !existingEmpty) {
-        body.innerHTML = `<div class="empty-state compact">${emptyMsg}</div>`;
-      } else if (cards.length > 0 && existingEmpty) {
-        existingEmpty.remove();
-      }
-    }
-  });
+function syncStickerUpdateToServer(id, patch) {
+  apiJson("/api/update-sticker", {
+    method: "POST",
+    body: JSON.stringify({ session_id: state.sessionId, id, ...patch }),
+  }).catch(() => {});
 }
 
-function applySplitCardChangeInPlace(card, updated) {
-  const box = $("sticker-review-container");
-  updateSplitCounts();
-
-  // Update card visuals in place
-  card.className = `st-card rule-${updated.rule} ${updated.include ? "" : "excluded"}`;
-  const wrap = card.querySelector("[data-toggle-inc]");
-  if (wrap) {
-    wrap.title = updated.include ? "Hariç tutmak için tıklayın" : "Tekrar dahil etmek için tıklayın";
-  }
-  const chk = card.querySelector(".st-check");
-  if (chk) chk.textContent = updated.include ? "✓" : "";
-  const sel = card.querySelector("[data-rule-select]");
-  if (sel) {
-    sel.className = `rule-select ${updated.rule}`;
-    sel.value = updated.rule;
-  }
-
-  if (state.filter === "split") {
-    const targetCls = !updated.include
-      ? "excluded-group"
-      : updated.rule === "rect"
-      ? "rect-group"
-      : updated.rule === "sheet"
-      ? "sheet-group"
-      : "unique-group";
-    const targetBody = box.querySelector(`.${targetCls} .review-group-body`);
-    if (!targetBody) {
-      // Target optional group (sheet-group / excluded-group) doesn't exist yet; re-render while preserving scroll
-      renderSplitItems();
-      return;
-    }
-    const oldBody = card.closest(".review-group-body");
-    if (oldBody !== targetBody) {
-      const savedOldTop = oldBody ? oldBody.scrollTop : 0;
-      const savedTargetTop = targetBody.scrollTop;
-      const savedWinY = window.scrollY;
-      targetBody.appendChild(card);
-      if (oldBody) oldBody.scrollTop = savedOldTop;
-      targetBody.scrollTop = savedTargetTop;
-      window.scrollTo(0, savedWinY);
-    }
-    updateGroupBadges();
-    return;
-  }
-
-  // Single-category filter tab: if item no longer matches the active filter, remove card in place
-  const matches =
-    (state.filter === "excluded" && !updated.include) ||
-    (state.filter !== "excluded" && updated.include && updated.rule === state.filter);
-  if (!matches) {
-    const savedWinY = window.scrollY;
-    card.remove();
-    const grid = box.querySelector(".sticker-grid");
-    if (grid && !grid.querySelector(".st-card")) {
-      box.innerHTML = `<div class="empty-state">Bu grupta sticker yok.</div>`;
-    }
-    window.scrollTo(0, savedWinY);
-  }
-}
-
-function bindSplitCardEvents(container) {
+function bindStudioCardEvents(container) {
   container.querySelectorAll("[data-toggle-inc]").forEach((el) => {
     el.addEventListener("click", () => {
       const id = el.dataset.toggleInc;
-      const raw = state.splitItems.find((x) => x.id === id);
-      if (!raw) return;
-      const cur = effectiveSplit(raw);
-      state.splitOverrides[id] = { include: !cur.include, rule: cur.rule };
+      const st = state.stickers.find((x) => x.id === id);
+      if (!st) return;
+      st.include = !st.include;
+      syncStickerUpdateToServer(id, { include: st.include });
+      updateStudioCounts();
       const card = el.closest(".st-card");
-      if (card) applySplitCardChangeInPlace(card, effectiveSplit(raw));
-      else renderSplitItems();
+      if (!card) return;
+      card.classList.toggle("excluded", !st.include);
+      const chk = card.querySelector(".st-check");
+      if (chk) chk.textContent = st.include ? "✓" : "";
+      el.title = st.include ? "Hariç tutmak için tıklayın" : "Tekrar dahil etmek için tıklayın";
+      // In category filter view, remove card in-place if it no longer matches active filter (0px scroll jump!)
+      if (state.viewMode === "category" && state.filter !== "all") {
+        const matches =
+          (state.filter === "excluded" && !st.include) ||
+          (state.filter !== "excluded" && st.include && st.rule === state.filter);
+        if (!matches) card.remove();
+      }
     });
   });
 
   container.querySelectorAll("[data-rule-select]").forEach((sel) => {
     sel.addEventListener("change", () => {
       const id = sel.dataset.ruleSelect;
-      const raw = state.splitItems.find((x) => x.id === id);
-      if (!raw) return;
-      state.splitOverrides[id] = { include: true, rule: sel.value };
+      const st = state.stickers.find((x) => x.id === id);
+      if (!st) return;
+      st.rule = sel.value;
+      st.include = true;
+      syncStickerUpdateToServer(id, { rule: st.rule, include: true });
+      updateStudioCounts();
       const card = sel.closest(".st-card");
-      if (card) applySplitCardChangeInPlace(card, effectiveSplit(raw));
-      else renderSplitItems();
-    });
-  });
-}
-
-function renderSplitItems() {
-  updateSplitCounts();
-  const box = $("sticker-review-container");
-
-  // Save current scroll positions of window and every category box BEFORE updating DOM
-  const savedWinY = window.scrollY;
-  const savedScrolls = {};
-  ["unique-group", "rect-group", "sheet-group", "excluded-group"].forEach((cls) => {
-    const el = box.querySelector(`.${cls} .review-group-body`);
-    if (el) savedScrolls[cls] = el.scrollTop;
-  });
-
-  if (!state.splitItems.length) {
-    box.innerHTML = `<div class="empty-state">Yukarıdan çoklu sayfaları seçip "Seçime Göre Ayır →" düğmesine basın.</div>`;
-    return;
-  }
-
-  const all = state.splitItems.map(effectiveSplit);
-  const uniques = all.filter((s) => s.include && s.rule === "unique");
-  const rects = all.filter((s) => s.include && s.rule === "rect");
-  const sheets = all.filter((s) => s.include && s.rule === "sheet");
-  const excluded = all.filter((s) => !s.include);
-
-  if (state.filter === "split") {
-    let html = `
-      <div class="review-split">
-        <div class="review-group unique-group">
-          <div class="review-group-head">
-            <div>
-              <div class="review-group-title"><span class="dot unique"></span> Unique (Özel Şekilli) <span class="badge">${uniques.length}</span></div>
-              <div class="review-group-sub">Adım 3'te arka planı temizlenir</div>
-            </div>
-          </div>
-          <div class="review-group-body">
-            ${uniques.length ? uniques.map(stickerCardHtml).join("") : `<div class="empty-state compact">Unique sticker yok.</div>`}
-          </div>
-        </div>
-
-        <div class="review-group rect-group">
-          <div class="review-group-head">
-            <div>
-              <div class="review-group-title"><span class="dot rect"></span> Dörtgen (Kare / Dikdörtgen) <span class="badge">${rects.length}</span></div>
-              <div class="review-group-sub">Adım 3'te içi korunur</div>
-            </div>
-          </div>
-          <div class="review-group-body">
-            ${rects.length ? rects.map(stickerCardHtml).join("") : `<div class="empty-state compact">Dörtgen sticker yok.</div>`}
-          </div>
-        </div>
-      </div>
-    `;
-    if (sheets.length) {
-      html += `
-        <div class="review-group sheet-group">
-          <div class="review-group-head">
-            <div>
-              <div class="review-group-title"><span class="dot sheet"></span> Tam Sayfa (Ayıklanmayan) <span class="badge">${sheets.length}</span></div>
-              <div class="review-group-sub">Bütün olarak korunur · Adım 4'te ayrı cm boyutu verilir</div>
-            </div>
-          </div>
-          <div class="review-group-body">
-            ${sheets.map(stickerCardHtml).join("")}
-          </div>
-        </div>
-      `;
-    }
-    if (excluded.length) {
-      html += `
-        <div class="review-group excluded-group">
-          <div class="review-group-head">
-            <div class="review-group-title">Hariç Tutulanlar <span class="badge">${excluded.length}</span></div>
-            <div class="review-group-sub">Geri eklemek için görsele tıklayın</div>
-          </div>
-          <div class="review-group-body">
-            ${excluded.map(stickerCardHtml).join("")}
-          </div>
-        </div>
-      `;
-    }
-    box.innerHTML = html;
-    bindSplitCardEvents(box);
-    // Restore exact scroll positions synchronously and after layout frame
-    const restoreScrolls = () => {
-      Object.entries(savedScrolls).forEach(([cls, top]) => {
-        const el = box.querySelector(`.${cls} .review-group-body`);
-        if (el) el.scrollTop = top;
-      });
-      window.scrollTo(0, savedWinY);
-    };
-    restoreScrolls();
-    requestAnimationFrame(restoreScrolls);
-    return;
-  }
-
-  const list =
-    state.filter === "unique" ? uniques :
-    state.filter === "rect" ? rects :
-    state.filter === "sheet" ? sheets : excluded;
-  if (!list.length) {
-    box.innerHTML = `<div class="empty-state">Bu grupta sticker yok.</div>`;
-    return;
-  }
-  box.innerHTML = `<div class="sticker-grid">${list.map(stickerCardHtml).join("")}</div>`;
-  bindSplitCardEvents(box);
-  window.scrollTo(0, savedWinY);
-  requestAnimationFrame(() => window.scrollTo(0, savedWinY));
-}
-
-function effectiveCleaned(st) {
-  const ov = state.cleanOverrides[st.id] || {};
-  return {
-    ...st,
-    include: ov.include !== undefined ? ov.include : st.include,
-    rule: ov.rule || st.rule,
-  };
-}
-
-function updateCleanedCounts() {
-  const incCount = state.cleanedStickers.map(effectiveCleaned).filter((s) => s.include).length;
-  $("cleaned-count-badge").textContent = incCount;
-  $("pill-count-3").textContent = incCount;
-  $("btn-go-step-4").disabled = incCount === 0;
-}
-
-function renderCleaned() {
-  const grid = $("cleaned-grid");
-  const all = state.cleanedStickers.map(effectiveCleaned);
-  updateCleanedCounts();
-
-  if (!all.length) {
-    grid.innerHTML = `<div class="empty-state">Arka planları temizlemek için "Arka Planları Temizle" düğmesine basın.</div>`;
-    return;
-  }
-
-  const t = Date.now();
-  grid.innerHTML = all.map((s) => `
-    <div class="st-card rule-${s.rule} ${s.include ? "" : "excluded"}" data-id="${s.id}">
-      <div class="st-img-wrap checker" data-clean-inc="${s.id}" title="${s.include ? "Hariç tutmak için tıklayın" : "Tekrar dahil etmek için tıklayın"}">
-        <span class="st-check">${s.include ? "✓" : ""}</span>
-        <img src="${s.url}?t=${t}" alt="${escapeHtml(s.source)}" loading="lazy" />
-      </div>
-      <div class="st-foot">
-        <span class="rule-btn ${s.rule}" style="cursor:default">${s.rule === "rect" ? "Dörtgen" : s.rule === "sheet" ? "Tam Sayfa" : "Unique"}</span>
-        <button type="button" class="tune-trigger ${s.tuned ? "tuned" : ""}" data-tune-id="${s.id}" title="Kenar ve arka plan ince ayarı">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
-            <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
-            <line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/>
-            <line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>
-          </svg>
-          Ayar
-        </button>
-      </div>
-    </div>
-  `).join("");
-
-  grid.querySelectorAll("[data-clean-inc]").forEach((el) => {
-    el.addEventListener("click", () => {
-      const id = el.dataset.cleanInc;
-      const cur = effectiveCleaned(state.cleanedStickers.find((x) => x.id === id));
-      const nextInc = !cur.include;
-      state.cleanOverrides[id] = { include: nextInc, rule: cur.rule };
-      // Update in-place — zero flicker, zero scroll jump!
-      const card = el.closest(".st-card");
-      if (card) {
-        card.classList.toggle("excluded", !nextInc);
-        const chk = card.querySelector(".st-check");
-        if (chk) chk.textContent = nextInc ? "✓" : "";
+      if (!card) return;
+      card.className = `st-card rule-${st.rule}`;
+      sel.className = `rule-select ${st.rule}`;
+      const chk = card.querySelector(".st-check");
+      if (chk) chk.textContent = "✓";
+      if (state.viewMode === "category" && state.filter !== "all" && state.filter !== st.rule) {
+        card.remove();
       }
-      updateCleanedCounts();
     });
   });
 
-  grid.querySelectorAll("[data-tune-id]").forEach((btn) => {
+  container.querySelectorAll("[data-tune-id]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
       openTuneModal(btn.dataset.tuneId);
     });
   });
+}
+
+function renderStudio() {
+  updateStudioCounts();
+  const box = $("studio-container");
+  $("studio-filter-bar").classList.toggle("hidden", state.viewMode !== "category");
+
+  if (!state.stickers.length) {
+    box.innerHTML = `<div class="empty-state">Adım 1'den görselleri ekleyip "Stickerları Hazırla →" düğmesine basın.</div>`;
+    return;
+  }
+
+  const ts = Date.now();
+
+  if (state.viewMode === "source") {
+    // Group pieces by their original source page so users can fix any page in 1 click!
+    const grouped = new Map();
+    state.sources.forEach((s) => grouped.set(s.name, { src: s, items: [] }));
+    state.stickers.forEach((st) => {
+      if (!grouped.has(st.source)) {
+        grouped.set(st.source, {
+          src: { name: st.source, url: `/api/session/${state.sessionId}/file/sources/${st.source}` },
+          items: [],
+        });
+      }
+      grouped.get(st.source).items.push(st);
+    });
+
+    const html = Array.from(grouped.values()).map(({ src, items }) => `
+      <div class="source-group-card" data-group-src="${escapeHtml(src.name)}">
+        <div class="source-group-head">
+          <div class="sg-left">
+            <img class="sg-thumb" src="${src.url}" alt="${escapeHtml(src.name)}" loading="lazy" />
+            <div>
+              <div class="sg-title">
+                <span>${escapeHtml(src.name)}</span>
+                <span class="badge">${items.length} parça</span>
+              </div>
+              <div class="micro-inline">Bu sayfa istediğiniz gibi bölünmediyse tek tıkla yeniden işleyin veya kutuyla kesin.</div>
+            </div>
+          </div>
+          <div class="bar-actions flex-wrap">
+            <button type="button" class="btn btn-ghost btn-sm" data-open-crop="${escapeHtml(src.name)}">✂ Kutuyla Kes</button>
+            ${state.aiAvailable ? `<button type="button" class="btn btn-ghost btn-sm" data-reproc-src="${escapeHtml(src.name)}" data-reproc-mode="ai">✨ AI Ayır</button>` : ""}
+            <button type="button" class="btn btn-ghost btn-sm" data-reproc-src="${escapeHtml(src.name)}" data-reproc-mode="split">Yeniden Ayır</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-reproc-src="${escapeHtml(src.name)}" data-reproc-mode="sheet">Tam Sayfa Yap</button>
+          </div>
+        </div>
+        <div class="source-group-body">
+          ${items.length ? items.map((s) => stickerCardHtml(s, ts)).join("") : `<div class="empty-state">Bu sayfadan parça yok.</div>`}
+        </div>
+      </div>
+    `).join("");
+
+    box.innerHTML = `<div class="source-group-list">${html}</div>`;
+    bindStudioCardEvents(box);
+
+    box.querySelectorAll("[data-open-crop]").forEach((btn) => {
+      btn.addEventListener("click", () => openCropModal(btn.dataset.openCrop));
+    });
+    box.querySelectorAll("[data-reproc-src]").forEach((btn) => {
+      btn.addEventListener("click", () => reprocessSingleSource(btn.dataset.reprocSrc, btn.dataset.reprocMode));
+    });
+    return;
+  }
+
+  // Category view
+  const list = state.stickers.filter((s) => {
+    if (state.filter === "all") return s.include;
+    if (state.filter === "excluded") return !s.include;
+    return s.include && s.rule === state.filter;
+  });
+
+  if (!list.length) {
+    box.innerHTML = `<div class="empty-state">Bu kategoride sticker yok.</div>`;
+    return;
+  }
+  box.innerHTML = `<div class="sticker-grid">${list.map((s) => stickerCardHtml(s, ts)).join("")}</div>`;
+  bindStudioCardEvents(box);
+}
+
+async function reprocessSingleSource(sourceName, mode) {
+  const savedY = window.scrollY;
+  showBusy(`${sourceName} yeniden işleniyor…`);
+  try {
+    const data = await apiJson("/api/reprocess-source", {
+      method: "POST",
+      body: JSON.stringify({
+        session_id: state.sessionId,
+        source: sourceName,
+        mode,
+        min_area: parseInt($("opt-min-area").value, 10) || 1200,
+        bg_tolerance: parseFloat($("opt-bg-tol").value) || 20,
+      }),
+    });
+    state.stickers = data.stickers || [];
+    state.sourceModes[sourceName] = mode;
+    renderStudio();
+    window.scrollTo(0, savedY);
+    showStatus(`${sourceName}: ${data.added_count} parça olarak güncellendi.`, "success");
+  } catch (err) {
+    showStatus(err.message, "error");
+  } finally {
+    hideBusy();
+  }
+}
+
+/* ── Interactive Sticker Editor Modal (Sliders + AI + Wand + Brush) ─ */
+
+function setEditorTool(tool) {
+  tuneState.tool = tool;
+  document.querySelectorAll(".editor-tools .tool-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tool === tool);
+  });
+  const canvas = $("tune-canvas");
+  canvas.className = "tune-canvas";
+  if (tool === "wand") canvas.classList.add("cursor-wand");
+  if (tool === "restore" || tool === "erase") canvas.classList.add("cursor-brush");
+
+  const subbar = $("tool-subbar");
+  const wandOpts = $("wand-opts");
+  const brushOpts = $("brush-opts");
+  subbar.classList.toggle("hidden", tool === "view");
+  wandOpts.classList.toggle("hidden", tool !== "wand");
+  brushOpts.classList.toggle("hidden", tool !== "restore" && tool !== "erase");
+
+  const tips = {
+    view: "Slider veya AI ile kesimi ayarlayın",
+    wand: "Silmek istediğiniz arka plan rengine / puantiyeye tıklayın",
+    restore: "Yeşil fırça ile kesilen ayağı / kanadı geri boyayın",
+    erase: "Kırmızı fırça ile kalan arka plan lekesini silin",
+  };
+  $("tool-tip-text").textContent = tips[tool] || "";
+}
+
+function clearBrushCanvas() {
+  const canvas = $("tune-canvas");
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  tuneState.hasBrush = false;
+}
+
+function syncBrushCanvasSize() {
+  const img = $("tune-img");
+  const canvas = $("tune-canvas");
+  const w = img.naturalWidth || 320;
+  const h = img.naturalHeight || 320;
+  if (canvas.width !== w || canvas.height !== h) {
+    // Preserve previous brush strokes if resizing slightly
+    let prev = null;
+    if (tuneState.hasBrush && canvas.width > 0 && canvas.height > 0) {
+      prev = document.createElement("canvas");
+      prev.width = canvas.width;
+      prev.height = canvas.height;
+      prev.getContext("2d").drawImage(canvas, 0, 0);
+    }
+    canvas.width = w;
+    canvas.height = h;
+    if (prev) {
+      canvas.getContext("2d").drawImage(prev, 0, 0, w, h);
+    }
+  }
 }
 
 function readTuneFormValues() {
@@ -540,6 +572,9 @@ function readTuneFormValues() {
     crop_expand: parseFloat($("tune-crop").value) || 0,
     fill_holes: $("tune-fill-holes").checked,
     raw_mode: $("tune-raw-mode").checked,
+    use_ai: $("tune-use-ai").checked,
+    wand_ops: tuneState.wandOps,
+    brush_overlay_b64: tuneState.hasBrush ? $("tune-canvas").toDataURL("image/png") : null,
   };
 }
 
@@ -549,6 +584,7 @@ function updateTuneSliderLabels() {
   $("tune-edge-val").textContent = `${v.edge_adjust > 0 ? "+" : ""}${v.edge_adjust} px`;
   $("tune-speck-val").textContent = `${Math.round(v.min_speck_pct)}%`;
   $("tune-crop-val").textContent = `${Math.round(v.crop_expand)}%`;
+  $("brush-size-val").textContent = `${$("brush-size").value} px`;
 }
 
 function renderTuneImageDisplay() {
@@ -599,14 +635,17 @@ function scheduleTunePreview(includeRaw = false) {
 }
 
 function openTuneModal(id) {
-  const st = state.cleanedStickers.find((x) => x.id === id);
+  const st = state.stickers.find((x) => x.id === id);
   if (!st) return;
   tuneState.id = id;
   tuneState.showRaw = false;
   tuneState.previewUrl = `${st.url}?t=${Date.now()}`;
   tuneState.rawUrl = "";
+  const saved = st.tune || {};
+  tuneState.wandOps = Array.isArray(saved.wand_ops) ? saved.wand_ops.map((x) => ({ ...x })) : [];
+  clearBrushCanvas();
+  setEditorTool("view");
 
-  const saved = state.tuneOverrides[id] || st.tune || {};
   const globalTol = parseFloat($("opt-bg-tol").value) || 20;
   $("tune-tol").value = saved.bg_tolerance !== undefined ? saved.bg_tolerance : globalTol;
   $("tune-edge").value = saved.edge_adjust !== undefined ? saved.edge_adjust : 0;
@@ -614,9 +653,11 @@ function openTuneModal(id) {
   $("tune-crop").value = saved.crop_expand !== undefined ? saved.crop_expand : 0;
   $("tune-fill-holes").checked = saved.fill_holes !== undefined ? saved.fill_holes : true;
   $("tune-raw-mode").checked = saved.raw_mode !== undefined ? saved.raw_mode : false;
+  $("tune-use-ai").checked = saved.use_ai !== undefined ? saved.use_ai : false;
+  $("tune-ai-card").classList.toggle("hidden", !state.aiAvailable);
 
   $("tune-crop-wrap").classList.toggle("hidden", !st.has_src_box);
-  $("tune-modal-title").textContent = `İnce Ayar · ${st.source}`;
+  $("tune-modal-title").textContent = `Düzenle · ${st.source}`;
   $("tune-dims").textContent = `${st.w}×${st.h}`;
   $("tune-compare-btn").textContent = "Orijinali Gör";
   $("tune-img").src = tuneState.previewUrl;
@@ -624,7 +665,6 @@ function openTuneModal(id) {
   updateTuneSliderLabels();
   $("tune-modal").classList.remove("hidden");
 
-  // Load initial interactive preview + original reference image
   fetchTunePreview(true);
 }
 
@@ -651,20 +691,15 @@ async function saveTuneModal(reset = false) {
         save: true,
       }),
     });
-    if (reset) {
-      delete state.tuneOverrides[id];
-    } else {
-      state.tuneOverrides[id] = data.tune;
-    }
-    const item = state.cleanedStickers.find((x) => x.id === id);
+    const item = state.stickers.find((x) => x.id === id);
     if (item) {
       item.w = data.w;
       item.h = data.h;
       item.tuned = data.tuned;
       item.tune = data.tune;
     }
-    // Update the card thumbnail IN-PLACE (zero scroll jump!)
-    const card = $("cleaned-grid").querySelector(`.st-card[data-id="${CSS.escape(id)}"]`);
+    // Update card thumbnail IN-PLACE (zero scroll jump!)
+    const card = $("studio-container").querySelector(`.st-card[data-id="${CSS.escape(id)}"]`);
     if (card) {
       const img = card.querySelector("img");
       if (img) img.src = `${data.url}?t=${Date.now()}`;
@@ -672,7 +707,7 @@ async function saveTuneModal(reset = false) {
       if (btn) btn.classList.toggle("tuned", !!data.tuned);
     }
     closeTuneModal();
-    showStatus(reset ? "Sticker varsayılan kesime sıfırlandı." : "Sticker ince ayarı kaydedildi.", "success");
+    showStatus(reset ? "Sticker varsayılan kesime sıfırlandı." : "Sticker düzenlemesi kaydedildi.", "success");
   } catch (err) {
     showStatus(err.message, "error");
   } finally {
@@ -681,10 +716,174 @@ async function saveTuneModal(reset = false) {
   }
 }
 
+function initTuneCanvasEvents() {
+  const img = $("tune-img");
+  const canvas = $("tune-canvas");
+  img.addEventListener("load", syncBrushCanvasSize);
+
+  const getRelPoint = (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const cx = e.clientX !== undefined ? e.clientX : (e.touches && e.touches[0] ? e.touches[0].clientX : 0);
+    const cy = e.clientY !== undefined ? e.clientY : (e.touches && e.touches[0] ? e.touches[0].clientY : 0);
+    const nx = Math.max(0, Math.min(1, (cx - rect.left) / Math.max(1, rect.width)));
+    const ny = Math.max(0, Math.min(1, (cy - rect.top) / Math.max(1, rect.height)));
+    return { nx, ny, px: nx * canvas.width, py: ny * canvas.height };
+  };
+
+  const paintDot = (px, py) => {
+    const ctx = canvas.getContext("2d");
+    const r = (parseFloat($("brush-size").value) || 16) * (canvas.width / Math.max(1, canvas.getBoundingClientRect().width));
+    ctx.beginPath();
+    ctx.arc(px, py, Math.max(2, r * 0.5), 0, Math.PI * 2);
+    ctx.fillStyle = tuneState.tool === "restore" ? "rgba(34, 197, 94, 0.72)" : "rgba(239, 68, 68, 0.72)";
+    ctx.fill();
+    tuneState.hasBrush = true;
+  };
+
+  const onDown = (e) => {
+    if (tuneState.tool === "view") return;
+    e.preventDefault();
+    syncBrushCanvasSize();
+    const pt = getRelPoint(e);
+    if (tuneState.tool === "wand") {
+      tuneState.wandOps.push({
+        x: pt.nx,
+        y: pt.ny,
+        tol: Math.max(14, parseFloat($("tune-tol").value) || 26),
+        mode: $("wand-global").checked ? "global" : "flood",
+      });
+      fetchTunePreview(false);
+      return;
+    }
+    tuneState.drawing = true;
+    paintDot(pt.px, pt.py);
+  };
+
+  const onMove = (e) => {
+    if (!tuneState.drawing) return;
+    e.preventDefault();
+    const pt = getRelPoint(e);
+    paintDot(pt.px, pt.py);
+  };
+
+  const onUp = () => {
+    if (!tuneState.drawing) return;
+    tuneState.drawing = false;
+    fetchTunePreview(false);
+  };
+
+  canvas.addEventListener("pointerdown", onDown);
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
+}
+
+/* ── Manual Box Crop Modal ───────────────────────────────────────── */
+
+function openCropModal(sourceName) {
+  cropState.source = sourceName;
+  cropState.box = null;
+  cropState.dragging = false;
+  $("crop-modal-title").textContent = `Manuel Kes · ${sourceName}`;
+  $("crop-img").src = `/api/session/${state.sessionId}/file/sources/${sourceName}`;
+  $("crop-rect").classList.add("hidden");
+  $("crop-add-btn").disabled = true;
+  const aiOpt = $("crop-bg-mode").querySelector('option[value="ai"]');
+  if (aiOpt) aiOpt.disabled = !state.aiAvailable;
+  $("crop-modal").classList.remove("hidden");
+}
+
+function closeCropModal() {
+  cropState.source = null;
+  cropState.dragging = false;
+  $("crop-modal").classList.add("hidden");
+}
+
+function initCropEvents() {
+  const wrap = $("crop-wrap");
+  const boxEl = $("crop-rect");
+
+  const relPos = (e) => {
+    const r = wrap.getBoundingClientRect();
+    const nx = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+    const ny = Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height)));
+    return { nx, ny };
+  };
+
+  const updateBoxVisual = (x0, y0, x1, y1) => {
+    const lx = Math.min(x0, x1);
+    const ly = Math.min(y0, y1);
+    const w = Math.abs(x1 - x0);
+    const h = Math.abs(y1 - y0);
+    boxEl.style.left = `${lx * 100}%`;
+    boxEl.style.top = `${ly * 100}%`;
+    boxEl.style.width = `${w * 100}%`;
+    boxEl.style.height = `${h * 100}%`;
+    boxEl.classList.remove("hidden");
+  };
+
+  wrap.addEventListener("pointerdown", (e) => {
+    if (!cropState.source) return;
+    e.preventDefault();
+    const p = relPos(e);
+    cropState.dragging = true;
+    cropState.startX = p.nx;
+    cropState.startY = p.ny;
+    cropState.box = [p.nx, p.ny, p.nx, p.ny];
+    updateBoxVisual(p.nx, p.ny, p.nx, p.ny);
+  });
+
+  window.addEventListener("pointermove", (e) => {
+    if (!cropState.dragging) return;
+    const p = relPos(e);
+    cropState.box = [cropState.startX, cropState.startY, p.nx, p.ny];
+    updateBoxVisual(cropState.startX, cropState.startY, p.nx, p.ny);
+  });
+
+  window.addEventListener("pointerup", () => {
+    if (!cropState.dragging) return;
+    cropState.dragging = false;
+    if (!cropState.box) return;
+    const [x0, y0, x1, y1] = cropState.box;
+    const valid = Math.abs(x1 - x0) > 0.02 && Math.abs(y1 - y0) > 0.02;
+    $("crop-add-btn").disabled = !valid;
+    if (!valid) boxEl.classList.add("hidden");
+  });
+
+  $("crop-add-btn").addEventListener("click", async () => {
+    if (!cropState.source || !cropState.box) return;
+    const savedY = window.scrollY;
+    showBusy("Seçilen alan sticker olarak kesiliyor…");
+    try {
+      const data = await apiJson("/api/manual-crop", {
+        method: "POST",
+        body: JSON.stringify({
+          session_id: state.sessionId,
+          source: cropState.source,
+          box: cropState.box,
+          bg_mode: $("crop-bg-mode").value,
+          bg_tolerance: parseFloat($("opt-bg-tol").value) || 20,
+        }),
+      });
+      state.stickers = data.stickers || [];
+      renderStudio();
+      window.scrollTo(0, savedY);
+      boxEl.classList.add("hidden");
+      $("crop-add-btn").disabled = true;
+      showStatus("Yeni sticker eklendi! İsterseniz aynı sayfadan başka bir parça daha çizebilirsiniz.", "success");
+    } catch (err) {
+      showStatus(err.message, "error");
+    } finally {
+      hideBusy();
+    }
+  });
+}
+
+/* ── Step 3: Layout & Export ─────────────────────────────────────── */
+
 function renderPages() {
   const grid = $("pages-grid");
   const checker = $("opt-checker").checked;
-  $("pill-count-4").textContent = state.pages.length;
+  $("pill-count-3").textContent = state.pages.length;
 
   if (!state.pages.length) {
     grid.innerHTML = `<div class="empty-state">Soldaki ölçüleri kontrol edip "Sayfaları Oluştur" düğmesine basın.</div>`;
@@ -693,10 +892,11 @@ function renderPages() {
   }
 
   $("export-actions").classList.remove("hidden");
+  const t = Date.now();
   grid.innerHTML = state.pages.map((p) => `
     <div class="page-card">
       <div class="page-img-wrap ${checker ? "checker" : ""}" data-zoom="${p.name}">
-        <img src="${p.url}?t=${Date.now()}" alt="${p.name}" />
+        <img src="${p.url}?t=${t}" alt="${p.name}" />
       </div>
       <div class="page-foot">
         <div>
@@ -721,103 +921,11 @@ function renderPages() {
   });
 }
 
-async function uploadFiles(fileList) {
-  const files = Array.from(fileList || []).filter((f) => f.type.startsWith("image/"));
-  if (!files.length) return;
-  showBusy(`${files.length} görsel yükleniyor…`);
-  try {
-    const fd = new FormData();
-    files.forEach((f) => fd.append("files", f, f.name));
-    const res = await fetch(`/api/upload/${state.sessionId}`, { method: "POST", body: fd });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "Yükleme hatası");
-    state.sources = data.sources;
-    renderSources();
-    showStatus(data.message, "success");
-  } catch (err) {
-    showStatus(err.message, "error");
-  } finally {
-    hideBusy();
-  }
-}
-
-async function runSplit() {
-  showBusy("Seçilen çoklu sayfalar ayrılıyor ve 3 kategoriye sınıflandırılıyor…");
-  try {
-    const sheetSources = state.detectedSheets
-      .filter((s) => !state.extractSheetSet.has(s.name))
-      .map((s) => s.name);
-    const data = await apiJson("/api/split", {
-      method: "POST",
-      body: JSON.stringify({
-        session_id: state.sessionId,
-        split_multi: true,
-        min_area: parseInt($("opt-min-area").value, 10) || 1200,
-        sheet_sources: sheetSources,
-      }),
-    });
-    state.splitItems = data.items;
-    state.splitOverrides = {};
-    state.cleanedStickers = [];
-    state.cleanOverrides = {};
-    state.tuneOverrides = {};
-    state.pages = [];
-    renderSplitItems();
-    renderCleaned();
-    renderPages();
-
-    const sbox = $("suspect-box");
-    if (data.suspect_sources && data.suspect_sources.length) {
-      const names = data.suspect_sources.map((x) => escapeHtml(x.source)).join(", ");
-      sbox.innerHTML = `<strong>Kontrol önerilen (${data.suspect_sources.length}):</strong> ${names}`;
-      sbox.classList.remove("hidden");
-    } else {
-      sbox.classList.add("hidden");
-    }
-    showStatus(
-      `${data.source_count} görselden ${data.items.length} öğe hazırlandı (Unique: ${data.unique_count}, Dörtgen: ${data.rect_count}, Tam Sayfa: ${data.sheet_count || 0}). Kontrol edip onaylayın.`,
-      "success"
-    );
-  } catch (err) {
-    showStatus(err.message, "error");
-  } finally {
-    hideBusy();
-  }
-}
-
-async function runClean() {
-  showBusy("Onaylanan sınıflandırmaya göre arka planlar temizleniyor…");
-  try {
-    const data = await apiJson("/api/clean", {
-      method: "POST",
-      body: JSON.stringify({
-        session_id: state.sessionId,
-        overrides: state.splitOverrides,
-        tune_overrides: state.tuneOverrides,
-        remove_bg: $("opt-remove-bg").checked,
-        preserve_alpha: $("opt-preserve-alpha").checked,
-        bg_tolerance: parseFloat($("opt-bg-tol").value) || 20,
-      }),
-    });
-    state.cleanedStickers = data.stickers;
-    state.cleanOverrides = {};
-    state.pages = [];
-    renderCleaned();
-    renderPages();
-    showStatus(
-      `${data.stickers.length} stickerın arka planı temizlendi (Unique: ${data.unique_count}, Dörtgen: ${data.rect_count}).`,
-      "success"
-    );
-  } catch (err) {
-    showStatus(err.message, "error");
-  } finally {
-    hideBusy();
-  }
-}
-
 async function runLayout() {
   showBusy("Stickerlar cm ölçeğinde sayfalara yerleştiriliyor…");
   try {
+    const overrides = {};
+    state.stickers.forEach((s) => { overrides[s.id] = { include: s.include, rule: s.rule }; });
     const data = await apiJson("/api/layout", {
       method: "POST",
       body: JSON.stringify({
@@ -837,10 +945,10 @@ async function runLayout() {
         cutline: $("opt-cutline").checked,
         add_contour_to_rect: $("opt-rect-contour").checked,
         bg_mode: $("opt-bg-mode").value,
-        overrides: state.cleanOverrides,
+        overrides,
       }),
     });
-    state.pages = data.pages;
+    state.pages = data.pages || [];
     const st = data.stats;
     $("layout-summary").textContent =
       `${st.page_count} sayfa · ${st.total_stickers} öğe (Unique: ${st.unique_count}, Dörtgen: ${st.rect_count}, Tam Sayfa: ${st.sheet_count || 0}) · ${st.page_w_px}×${st.page_h_px} px (${st.dpi} DPI, ${st.bg_mode === "transparent" ? "Şeffaf" : "Beyaz"})`;
@@ -855,68 +963,22 @@ async function runLayout() {
   }
 }
 
-function getEffectiveTheme() {
-  const attr = document.documentElement.dataset.theme;
-  if (attr === "light" || attr === "dark") return attr;
-  return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
-    ? "dark"
-    : "light";
-}
-
-function updateThemeButtonA11y() {
-  const btn = $("btn-theme-toggle");
-  if (!btn) return;
-  const active = getEffectiveTheme();
-  const label = active === "dark"
-    ? "Koyu tema aktif — Açık temaya geç"
-    : "Açık tema aktif — Koyu temaya geç";
-  btn.title = label;
-  btn.setAttribute("aria-label", label);
-}
-
-function initThemeSwitcher() {
-  const btn = $("btn-theme-toggle");
-  if (!btn) return;
-
-  try {
-    const saved = localStorage.getItem("sticky-theme");
-    if (saved === "light" || saved === "dark") {
-      document.documentElement.dataset.theme = saved;
-    } else {
-      delete document.documentElement.dataset.theme;
-    }
-  } catch (e) {}
-
-  updateThemeButtonA11y();
-
-  btn.addEventListener("click", () => {
-    const next = getEffectiveTheme() === "dark" ? "light" : "dark";
-    document.documentElement.dataset.theme = next;
-    try { localStorage.setItem("sticky-theme", next); } catch (e) {}
-    updateThemeButtonA11y();
-  });
-
-  if (window.matchMedia) {
-    const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    const onChange = () => {
-      if (!document.documentElement.dataset.theme) {
-        updateThemeButtonA11y();
-      }
-    };
-    if (mq.addEventListener) mq.addEventListener("change", onChange);
-  }
-}
+/* ── App Bootstrap ───────────────────────────────────────────────── */
 
 async function init() {
   initThemeSwitcher();
+  initTuneCanvasEvents();
+  initCropEvents();
+
   try {
     const sess = await apiJson("/api/session", { method: "POST" });
     state.sessionId = sess.session_id;
+    state.aiAvailable = !!sess.ai_available;
   } catch (err) {
     showStatus(`Başlatma hatası: ${err.message}`, "error");
   }
 
-  // Step navigation
+  // Stepper & back buttons
   document.querySelectorAll(".step-pill").forEach((b) => {
     b.addEventListener("click", () => gotoStep(Number(b.dataset.step)));
   });
@@ -925,11 +987,11 @@ async function init() {
   });
   $("status-close").addEventListener("click", () => $("status-bar").classList.add("hidden"));
 
-  // Step 1 actions
+  // Step 1: Pinterest fetch & file upload
   $("btn-fetch-pinterest").addEventListener("click", async () => {
     const url = $("pinterest-url").value.trim();
     if (!url) return showStatus("Lütfen bir Pinterest pano bağlantısı girin.", "error");
-    showBusy("Panodaki bütün pinler yüksek çözünürlükle indiriliyor…");
+    showBusy("Panodaki pinler yüksek çözünürlükle indiriliyor ve analiz ediliyor…");
     try {
       const data = await apiJson("/api/fetch-pinterest", {
         method: "POST",
@@ -939,8 +1001,9 @@ async function init() {
           replace: $("fetch-replace").checked,
         }),
       });
-      state.sources = data.sources;
-      renderSources();
+      state.sources = data.sources || [];
+      if ($("fetch-replace").checked) state.sourceModes = {};
+      await analyzeSources();
       showStatus(data.message, data.limited_by_login ? "error" : "success");
     } catch (err) {
       showStatus(err.message, "error");
@@ -959,20 +1022,28 @@ async function init() {
       body: JSON.stringify({ session_id: state.sessionId }),
     });
     state.sources = [];
-    state.detectedSheets = [];
-    state.extractSheetSet.clear();
-    state.splitItems = [];
-    state.splitOverrides = {};
-    state.cleanedStickers = [];
-    state.cleanOverrides = {};
-    state.tuneOverrides = {};
+    state.sourceModes = {};
+    state.stickers = [];
     state.pages = [];
     renderSources();
-    renderDetectedSheets();
-    renderSplitItems();
-    renderCleaned();
+    renderStudio();
     renderPages();
   });
+
+  const applyBulkSourceMode = (fn) => {
+    state.sources.forEach((s) => { state.sourceModes[s.name] = fn(s); });
+    $("source-grid").querySelectorAll(".src-card").forEach((card) => {
+      const name = card.dataset.srcName;
+      const mode = state.sourceModes[name] || "split";
+      card.className = `src-card mode-${mode}`;
+      const sel = card.querySelector("[data-mode-src]");
+      if (sel) sel.value = mode;
+    });
+    updateSourceSummary();
+  };
+  $("btn-role-auto").addEventListener("click", () => applyBulkSourceMode((s) => s.default_mode || (s.is_multi ? "split" : "single")));
+  $("btn-role-all-split").addEventListener("click", () => applyBulkSourceMode(() => "split"));
+  $("btn-role-all-sheet").addEventListener("click", () => applyBulkSourceMode(() => "sheet"));
 
   const dz = $("dropzone");
   const fi = $("file-input");
@@ -987,59 +1058,35 @@ async function init() {
     uploadFiles(e.dataTransfer.files);
   });
 
-  $("btn-go-step-2").addEventListener("click", async () => {
-    gotoStep(2);
-    if (!state.detectedSheets.length && !state.splitItems.length) {
-      await runDetectSheets();
-    }
+  $("btn-process").addEventListener("click", runProcessAll);
+
+  // Step 2: Studio view switcher, filters, bulk actions
+  document.querySelectorAll(".view-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".view-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.viewMode = btn.dataset.view;
+      renderStudio();
+    });
   });
 
-  // Step 2 actions (2A: Select multi-sheets, 2B: Review 3 categories)
-  $("btn-rescan-sheets").addEventListener("click", runDetectSheets);
-  $("btn-sheets-all-extract").addEventListener("click", () => {
-    state.extractSheetSet = new Set(state.detectedSheets.map((s) => s.name));
-    $("detected-sheets-grid").querySelectorAll(".ds-card").forEach((card) => {
-      card.classList.remove("keep-sheet");
-      const foot = card.querySelector(".ds-foot");
-      if (foot) foot.textContent = "✓ Ayıkla (Parçalara Böl)";
-    });
-    updateDetectedSheetsHint();
-  });
-  $("btn-sheets-all-keep").addEventListener("click", () => {
-    state.extractSheetSet.clear();
-    $("detected-sheets-grid").querySelectorAll(".ds-card").forEach((card) => {
-      card.classList.add("keep-sheet");
-      const foot = card.querySelector(".ds-foot");
-      if (foot) foot.textContent = "Tam Sayfa Kalsın";
-    });
-    updateDetectedSheetsHint();
-  });
-  $("btn-split").addEventListener("click", runSplit);
-  $("btn-select-all").addEventListener("click", () => {
-    state.splitItems.forEach((s) => {
-      const cur = effectiveSplit(s);
-      state.splitOverrides[s.id] = { include: true, rule: cur.rule };
-    });
-    renderSplitItems();
-  });
   document.querySelectorAll(".filter-chip").forEach((chip) => {
     chip.addEventListener("click", () => {
       document.querySelectorAll(".filter-chip").forEach((c) => c.classList.remove("active"));
       chip.classList.add("active");
       state.filter = chip.dataset.filter;
-      renderSplitItems();
+      renderStudio();
     });
   });
-  $("btn-go-step-3").addEventListener("click", async () => {
-    gotoStep(3);
-    await runClean();
+
+  $("btn-select-all").addEventListener("click", () => {
+    state.stickers.forEach((s) => { s.include = true; });
+    renderStudio();
   });
+  $("btn-reprocess-all").addEventListener("click", runProcessAll);
+  $("btn-go-step-3").addEventListener("click", () => gotoStep(3));
 
-  // Step 3 actions (Clean backgrounds)
-  $("btn-clean").addEventListener("click", runClean);
-  $("btn-go-step-4").addEventListener("click", () => gotoStep(4));
-
-  // Step 4 actions (Layout & Export)
+  // Step 3: Layout & Export
   $("opt-paper-preset").addEventListener("change", () => {
     const val = $("opt-paper-preset").value;
     if (val === "custom") return;
@@ -1053,19 +1100,28 @@ async function init() {
   $("opt-checker").addEventListener("change", renderPages);
   $("btn-layout").addEventListener("click", runLayout);
 
-  // Modal close
+  // Modals: Zoom, Sticker Editor, Manual Box Crop
   $("modal-close").addEventListener("click", () => $("modal").classList.add("hidden"));
   $("modal").querySelector(".modal-backdrop").addEventListener("click", () => $("modal").classList.add("hidden"));
 
-  // Per-sticker Fine-Tune Modal events
-  document.querySelectorAll("[data-tune-close]").forEach((el) => {
-    el.addEventListener("click", closeTuneModal);
+  document.querySelectorAll("[data-tune-close]").forEach((el) => el.addEventListener("click", closeTuneModal));
+  document.querySelectorAll(".editor-tools .tool-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setEditorTool(btn.dataset.tool));
+  });
+  $("wand-undo").addEventListener("click", () => {
+    tuneState.wandOps.pop();
+    fetchTunePreview(false);
+  });
+  $("brush-size").addEventListener("input", updateTuneSliderLabels);
+  $("brush-clear").addEventListener("click", () => {
+    clearBrushCanvas();
+    fetchTunePreview(false);
   });
   ["tune-tol", "tune-edge", "tune-speck"].forEach((id) => {
     $(id).addEventListener("input", () => scheduleTunePreview(false));
   });
   $("tune-crop").addEventListener("input", () => scheduleTunePreview(true));
-  ["tune-fill-holes", "tune-raw-mode"].forEach((id) => {
+  ["tune-fill-holes", "tune-raw-mode", "tune-use-ai"].forEach((id) => {
     $(id).addEventListener("change", () => scheduleTunePreview(false));
   });
   $("tune-compare-btn").addEventListener("click", () => {
@@ -1077,9 +1133,13 @@ async function init() {
   });
   $("tune-save").addEventListener("click", () => saveTuneModal(false));
   $("tune-reset").addEventListener("click", () => saveTuneModal(true));
+
+  document.querySelectorAll("[data-crop-close]").forEach((el) => el.addEventListener("click", closeCropModal));
+
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       if (!$("tune-modal").classList.contains("hidden")) closeTuneModal();
+      if (!$("crop-modal").classList.contains("hidden")) closeCropModal();
       if (!$("modal").classList.contains("hidden")) $("modal").classList.add("hidden");
     }
   });

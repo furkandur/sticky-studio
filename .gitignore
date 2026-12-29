@@ -2,6 +2,7 @@
 pins/
 pins1pages/
 webapp/sessions/
+webapp/.u2net/
 webapp/.pinterest_config.json
 
 # Python & virtualenvs

@@ -5,6 +5,11 @@ Dependencies: Pillow, numpy, scipy
 
 from __future__ import annotations
 
+import base64
+import io
+import os
+import threading
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
@@ -12,6 +17,91 @@ from typing import Callable, List, Optional, Tuple
 import numpy as np
 from PIL import Image, ImageDraw
 from scipy import ndimage
+
+try:
+    import cv2  # type: ignore
+except Exception:
+    cv2 = None
+
+try:
+    import onnxruntime as ort  # type: ignore
+except Exception:
+    ort = None
+
+_U2NETP_URL = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx"
+_AI_LOCK = threading.Lock()
+_AI_SESSION = None
+
+
+def _get_u2netp_path() -> Path:
+    base = Path(os.environ.get("U2NET_HOME", str(Path(__file__).resolve().parent / ".u2net")))
+    p1 = base / "models" / "u2netp" / "u2netp.onnx"
+    if p1.is_file():
+        return p1
+    p2 = base / "u2netp.onnx"
+    if p2.is_file():
+        return p2
+    # Also check default user home cache
+    p3 = Path.home() / ".u2net" / "models" / "u2netp" / "u2netp.onnx"
+    if p3.is_file():
+        return p3
+    return p1
+
+
+def is_ai_available() -> bool:
+    if ort is None:
+        return False
+    return _get_u2netp_path().is_file()
+
+
+def _get_ai_session():
+    global _AI_SESSION
+    if _AI_SESSION is not None:
+        return _AI_SESSION
+    if ort is None:
+        raise RuntimeError("onnxruntime kurulu değil.")
+    with _AI_LOCK:
+        if _AI_SESSION is not None:
+            return _AI_SESSION
+        model_path = _get_u2netp_path()
+        if not model_path.is_file():
+            model_path.parent.mkdir(parents=True, exist_ok=True)
+            urllib.request.urlretrieve(_U2NETP_URL, str(model_path))
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = min(4, max(1, os.cpu_count() or 2))
+        _AI_SESSION = ort.InferenceSession(str(model_path), sess_options=opts, providers=["CPUExecutionProvider"])
+        return _AI_SESSION
+
+
+def ai_salient_prob(rgb: np.ndarray) -> np.ndarray:
+    """Run local u2netp ONNX model (~150ms CPU, 0 tokens) and return float32 [0..1] foreground probability map."""
+    h, w = rgb.shape[:2]
+    sess = _get_ai_session()
+    inp_name = sess.get_inputs()[0].name
+    if cv2 is not None:
+        im = cv2.resize(rgb, (320, 320), interpolation=cv2.INTER_AREA).astype(np.float32)
+    else:
+        im = np.array(Image.fromarray(rgb, "RGB").resize((320, 320), Image.Resampling.BILINEAR), dtype=np.float32)
+    mx = float(im.max())
+    if mx > 0:
+        im = im / mx
+    im = (im - np.array([0.485, 0.456, 0.406], dtype=np.float32)) / np.array([0.229, 0.224, 0.225], dtype=np.float32)
+    x = np.transpose(im, (2, 0, 1))[None, ...].astype(np.float32)
+    pred = sess.run(None, {inp_name: x})[0][0, 0]
+    pmin, pmax = float(pred.min()), float(pred.max())
+    if pmax > pmin:
+        pred = (pred - pmin) / (pmax - pmin)
+    else:
+        pred = np.zeros_like(pred)
+    if cv2 is not None:
+        return cv2.resize(pred.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
+    return np.array(Image.fromarray((pred * 255).astype(np.uint8), "L").resize((w, h), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
+
+
+def ai_salient_mask(rgb: np.ndarray, threshold: float = 0.38) -> np.ndarray:
+    """Return boolean foreground mask using local u2netp ONNX model."""
+    prob = ai_salient_prob(rgb)
+    return prob >= float(np.clip(threshold, 0.05, 0.92))
 
 # Known specialized layouts from the user's existing pins/ collection (still works generally on any upload!)
 KNOWN_GRIDS = {
@@ -581,14 +671,15 @@ def _detect_inner_frame_crop(rgb: np.ndarray) -> Tuple[int, int, int, int]:
         while x1 > w - max_mx and float(is_edge_col[:, x1 - 1].mean()) > 0.82:
             x1 -= 1
 
-    # 2) Crisp dark rectangular hairline box inside outer 12% (e.g. pink dotted border + black box)
+    # 2) Crisp rectangular hairline box inside outer 12% (black OR medium-gray line, e.g. pink polka border + box)
     sub = rgb[y0:y1, x0:x1]
     sh, sw, _ = sub.shape
-    dark = sub.mean(axis=2) < 130
-    top_lines = [y for y in range(2, int(sh * 0.12)) if float(dark[y, int(sw * 0.15):int(sw * 0.85)].mean()) > 0.75]
-    bot_lines = [y for y in range(sh - int(sh * 0.12), sh - 2) if float(dark[y, int(sw * 0.15):int(sw * 0.85)].mean()) > 0.75]
-    left_lines = [x for x in range(2, int(sw * 0.12)) if float(dark[int(sh * 0.15):int(sh * 0.85), x].mean()) > 0.75]
-    right_lines = [x for x in range(sw - int(sw * 0.12), sw - 2) if float(dark[int(sh * 0.15):int(sh * 0.85), x].mean()) > 0.75]
+    lum_sub = sub.astype(np.float32).mean(axis=2)
+    dark = lum_sub < 175
+    top_lines = [y for y in range(2, int(sh * 0.12)) if float(dark[y, int(sw * 0.15):int(sw * 0.85)].mean()) > 0.72]
+    bot_lines = [y for y in range(sh - int(sh * 0.12), sh - 2) if float(dark[y, int(sw * 0.15):int(sw * 0.85)].mean()) > 0.72]
+    left_lines = [x for x in range(2, int(sw * 0.12)) if float(dark[int(sh * 0.15):int(sh * 0.85), x].mean()) > 0.72]
+    right_lines = [x for x in range(sw - int(sw * 0.12), sw - 2) if float(dark[int(sh * 0.15):int(sh * 0.85), x].mean()) > 0.72]
     if top_lines and bot_lines and (left_lines or right_lines):
         ny0 = max(top_lines) + 4
         ny1 = min(bot_lines) - 4
@@ -598,6 +689,152 @@ def _detect_inner_frame_crop(rgb: np.ndarray) -> Tuple[int, int, int, int]:
             return x0 + nx0, y0 + ny0, x0 + nx1, y0 + ny1
 
     return x0, y0, x1, y1
+
+
+def _score_box_candidate(boxes: List[Tuple[int, int, int, int, np.ndarray]], h: int, w: int) -> float:
+    """Score a sheet-split candidate: reward clean multi-sticker counts and penalize giant merged blobs."""
+    n = len(boxes)
+    if n < 2:
+        return -1.0
+    areas = [int(m.sum()) for (_, _, _, _, m) in boxes]
+    max_frac = max(areas) / max(1.0, float(h * w))
+    # Strongly penalize candidates that still have a giant merged blob (>32% of sheet)
+    penalty = 0.45 if max_frac > 0.32 else (0.75 if max_frac > 0.24 else 1.0)
+    # Mildly cap extreme over-fragmentation (>55 tiny fragments)
+    if n > 55:
+        penalty *= 0.55
+    return float(n) * penalty
+
+
+def _general_split_patterned_bg_boxes(rgb: np.ndarray, min_area: int) -> List[Tuple[int, int, int, int, np.ndarray]]:
+    """Multi-color / polka-dot / checkered background sheet splitter (e.g. gray dots on white, pink polka-dots).
+
+    Finds the top 2–3 dominant colors distributed across all 4 quadrants and removes them together
+    as a patterned background, then recovers thin limbs via Voronoi-safe attachment.
+    """
+    h, w, _ = rgb.shape
+    rgb_f = rgb.astype(np.float32)
+
+    q = (rgb // 16).astype(np.int32)
+    code = (q[:, :, 0] << 8) | (q[:, :, 1] << 4) | q[:, :, 2]
+    vals, cnts = np.unique(code, return_counts=True)
+    order = np.argsort(-cnts)[:10]
+
+    # Collect top 2..4 colors that appear in >= 3 of 4 quadrants (classic repeating bg pattern!)
+    bg_palette: List[np.ndarray] = []
+    bg_mask = np.zeros((h, w), dtype=bool)
+
+    # First check border colors so we strongly prefer colors actually present on the sheet background
+    border_strip = np.concatenate([
+        rgb_f[:10, :, :].reshape(-1, 3),
+        rgb_f[-10:, :, :].reshape(-1, 3),
+        rgb_f[:, :10, :].reshape(-1, 3),
+        rgb_f[:, -10:, :].reshape(-1, 3),
+    ], axis=0)
+
+    for idx in order:
+        if len(bg_palette) >= 3:
+            break
+        frac = float(cnts[idx]) / (h * w)
+        if frac < 0.032:
+            break
+        c_val = int(vals[idx])
+        col = np.array([(c_val >> 8) * 16 + 8, ((c_val >> 4) & 15) * 16 + 8, (c_val & 15) * 16 + 8], dtype=np.float32)
+        # Skip if very close to a color already in palette
+        if any(float(np.linalg.norm(col - existing)) < 18.0 for existing in bg_palette):
+            continue
+        # Must appear in >= 3 of 4 quadrants
+        cand = np.linalg.norm(rgb_f - col[None, None, :], axis=2) < 22.0
+        q_hits = sum(
+            float(cand[r0:r1, c0:c1].mean()) > 0.025
+            for r0, r1 in ((0, h // 2), (h // 2, h))
+            for c0, c1 in ((0, w // 2), (w // 2, w))
+        )
+        if q_hits < 3:
+            continue
+        # Must also appear near the outer border (so we never treat a recurring sticker color as bg!)
+        border_hit = float((np.linalg.norm(border_strip - col[None, :], axis=1) < 26.0).mean())
+        if border_hit < 0.025:
+            continue
+        bg_palette.append(col)
+        bg_mask |= cand
+
+    if len(bg_palette) < 2 or float(bg_mask.mean()) < 0.16:
+        return []
+
+    # Only keep large background components (or border-connected bg) so matching colors inside stickers survive!
+    bg_lbl, _ = ndimage.label(bg_mask, structure=np.ones((3, 3)))
+    bg_counts = np.bincount(bg_lbl.ravel())
+    border_mask = np.zeros((h, w), dtype=bool)
+    border_mask[0, :] = border_mask[-1, :] = border_mask[:, 0] = border_mask[:, -1] = True
+    border_ids = set(np.unique(bg_lbl[border_mask]).tolist())
+    border_ids.discard(0)
+    large_bg = bg_counts >= max(180, int(h * w * 0.006))
+    for bid in border_ids:
+        large_bg[bid] = True
+    large_bg[0] = False
+    bg_clean = large_bg[bg_lbl]
+
+    raw_fg = ~bg_clean
+    # Close tiny internal pinholes inside stickers (e.g. a dot of matching color) while keeping sticker gaps open
+    cross = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=bool)
+    fg = ndimage.binary_opening(raw_fg, structure=cross)
+    min_final = max(min_area, int(h * w * 0.0025))
+    fg = clean_small_specks(fg, min_area=min_final)
+    fg = ndimage.binary_fill_holes(fg)
+    fg = _split_oversized_blobs(fg, min_final)
+
+    lbl, n = ndimage.label(fg, structure=np.ones((3, 3)))
+    counts = np.bincount(lbl.ravel())
+    valid_ids = [
+        i for i in range(1, n + 1)
+        if min_final <= int(counts[i]) <= int(h * w * 0.55)
+    ]
+    if len(valid_ids) < 2:
+        return []
+
+    # Voronoi-safe limb recovery
+    valid_mask = np.isin(lbl, valid_ids)
+    lbl_clean = np.where(valid_mask, lbl, 0)
+    d_to_body, nearest_idx = ndimage.distance_transform_edt(lbl_clean == 0, return_indices=True)
+    raw_lbl, raw_n = ndimage.label(raw_fg, structure=np.ones((3, 3)))
+    if raw_n > 0:
+        raw_slices = ndimage.find_objects(raw_lbl)
+        for r_id in range(1, raw_n + 1):
+            sl = raw_slices[r_id - 1]
+            if not sl:
+                continue
+            r_comp = raw_lbl[sl] == r_id
+            touched = np.unique(lbl_clean[sl][r_comp])
+            touched = touched[touched > 0]
+            if len(touched) == 1:
+                lbl_clean[sl] = np.where(r_comp, touched[0], lbl_clean[sl])
+    nearby_extra = raw_fg & (lbl_clean == 0) & (d_to_body <= 4.0)
+    if np.any(nearby_extra):
+        lbl_clean[nearby_extra] = lbl_clean[nearest_idx[0][nearby_extra], nearest_idx[1][nearby_extra]]
+
+    slices = ndimage.find_objects(lbl_clean)
+    boxes = []
+    for i in valid_ids:
+        sl = slices[i - 1] if i - 1 < len(slices) else None
+        if not sl:
+            continue
+        y0, y1, x0, x1 = sl[0].start, sl[0].stop, sl[1].start, sl[1].stop
+        bw, bh = x1 - x0, y1 - y0
+        if min(bw, bh) < max(12, int(min(h, w) * 0.025)):
+            continue
+        if float(rgb_f[y0:y1, x0:x1].std()) < 13.0:
+            continue
+        boxes.append((y0, x0, y1, x1, i))
+    boxes.sort(key=lambda b: (b[0] // 60, b[1]))
+
+    out = []
+    for y0, x0, y1, x1, i in boxes:
+        py0, px0 = max(0, y0 - 2), max(0, x0 - 2)
+        py1, px1 = min(h, y1 + 2), min(w, x1 + 2)
+        comp = ndimage.binary_fill_holes(lbl_clean[py0:py1, px0:px1] == i)
+        out.append((py0, px0, py1, px1, comp))
+    return out
 
 
 def _split_oversized_blobs(fg: np.ndarray, min_area: int) -> np.ndarray:
@@ -649,10 +886,18 @@ def _smart_general_split(rgb: np.ndarray, min_area: int) -> List[Tuple[np.ndarra
     x0, y0, x1, y1 = _detect_inner_frame_crop(work_rgb)
     sub = work_rgb[y0:y1, x0:x1]
 
-    # Collect (y0, x0, y1, x1, binary_mask_in_sub) boxes from fast splitters
+    # Collect (y0, x0, y1, x1, binary_mask_in_sub) boxes from all 3 fast splitters
     r_dom = _general_split_dominant_bg_boxes(sub, min_area=work_min_area)
     r_ring = _general_split_white_rings_boxes(sub, min_area=work_min_area)
-    chosen = r_ring if (len(r_ring) >= 2 and len(r_ring) >= len(r_dom)) else (r_dom if len(r_dom) >= 2 else [])
+    r_pat = _general_split_patterned_bg_boxes(sub, min_area=work_min_area)
+    sh, sw = sub.shape[:2]
+    candidates = [
+        (_score_box_candidate(r_ring, sh, sw) * 1.05, r_ring),
+        (_score_box_candidate(r_pat, sh, sw) * 1.02, r_pat),
+        (_score_box_candidate(r_dom, sh, sw), r_dom),
+    ]
+    candidates.sort(key=lambda t: t[0], reverse=True)
+    chosen = candidates[0][1] if candidates[0][0] > 0 else []
     if len(chosen) < 2:
         return []
 
@@ -1059,7 +1304,8 @@ def detect_multi_sheet_info(path: Path, min_area: int = 1200) -> dict:
     sub = rgb[y0:y1, x0:x1]
     r_dom = _general_split_dominant_bg_boxes(sub, min_area=w_min_area)
     r_ring = _general_split_white_rings_boxes(sub, min_area=w_min_area)
-    best_n = max(len(r_dom), len(r_ring))
+    r_pat = _general_split_patterned_bg_boxes(sub, min_area=w_min_area)
+    best_n = max(len(r_dom), len(r_ring), len(r_pat))
     return {"is_multi": best_n >= 2, "estimated_count": max(1, best_n), "suspect": False}
 
 
@@ -1144,6 +1390,131 @@ def _disk_struct(radius: int) -> np.ndarray:
     return (xx * xx + yy * yy) <= (r * r)
 
 
+def apply_magic_wand(rgb: np.ndarray, fg: np.ndarray, wand_ops: List[dict]) -> np.ndarray:
+    """Apply user magic-wand click operations to remove stubborn background spots or repeating dot colors."""
+    if not wand_ops:
+        return fg
+    h, w = rgb.shape[:2]
+    rgb_f = rgb.astype(np.float32)
+    out = fg.copy()
+    for op in wand_ops:
+        nx = float(np.clip(op.get("x", 0.5), 0.0, 1.0))
+        ny = float(np.clip(op.get("y", 0.5), 0.0, 1.0))
+        tol = float(np.clip(op.get("tol", 28.0), 4.0, 95.0))
+        mode = str(op.get("mode", "flood"))
+        px = min(w - 1, max(0, int(round(nx * (w - 1)))))
+        py = min(h - 1, max(0, int(round(ny * (h - 1)))))
+        # Average 3x3 patch around clicked pixel for stable color sampling
+        patch = rgb_f[max(0, py - 1):min(h, py + 2), max(0, px - 1):min(w, px + 2)]
+        target = np.median(patch.reshape(-1, 3), axis=0)
+        match = np.linalg.norm(rgb_f - target[None, None, :], axis=2) <= tol
+        if mode == "global":
+            out = out & (~match)
+        else:
+            seed = np.zeros((h, w), dtype=bool)
+            seed[py, px] = True
+            region = ndimage.binary_propagation(seed, mask=match, structure=np.ones((3, 3), dtype=bool))
+            out = out & (~region)
+    return out
+
+
+def apply_brush_overlay(fg: np.ndarray, brush_overlay_b64: Optional[str]) -> np.ndarray:
+    """Apply HTML5 Canvas brush overlay (green=restore foreground, red=erase foreground)."""
+    if not brush_overlay_b64:
+        return fg
+    try:
+        raw_b64 = brush_overlay_b64.split(",", 1)[1] if "," in brush_overlay_b64 else brush_overlay_b64
+        buf = io.BytesIO(base64.b64decode(raw_b64))
+        ov = Image.open(buf).convert("RGBA")
+        h, w = fg.shape
+        if ov.size != (w, h):
+            ov = ov.resize((w, h), Image.Resampling.NEAREST)
+        ov_arr = np.array(ov)
+        painted = ov_arr[:, :, 3] > 32
+        if not np.any(painted):
+            return fg
+        r = ov_arr[:, :, 0]
+        g = ov_arr[:, :, 1]
+        restore = painted & (g > 130) & (r < 120)
+        erase = painted & (r > 130) & (g < 120)
+        out = fg.copy()
+        out[restore] = True
+        out[erase] = False
+        return out
+    except Exception:
+        return fg
+
+
+def ai_split_sheet(rgb: np.ndarray, min_area: int = 1200) -> List[Tuple[np.ndarray, bool, Optional[str], Optional[Tuple[int, int, int, int]]]]:
+    """Use local u2netp AI salient segmentation to extract multiple stickers from complex/patterned sheets."""
+    h, w = rgb.shape[:2]
+    x0, y0, x1, y1 = _detect_inner_frame_crop(rgb)
+    sub = rgb[y0:y1, x0:x1]
+    sh, sw = sub.shape[:2]
+    prob = ai_salient_prob(sub)
+    fg = prob >= 0.36
+    fg = ndimage.binary_fill_holes(fg)
+    min_c = max(min_area, int(sh * sw * 0.003))
+    fg = clean_small_specks(fg, min_area=min_c)
+    fg = _split_oversized_blobs(fg, min_c)
+    lbl, n = ndimage.label(fg, structure=np.ones((3, 3)))
+    counts = np.bincount(lbl.ravel())
+    slices = ndimage.find_objects(lbl)
+    out = []
+    for i in range(1, n + 1):
+        area = int(counts[i])
+        if area < min_c or area > int(sh * sw * 0.78):
+            continue
+        sl = slices[i - 1]
+        if not sl:
+            continue
+        by0, by1, bx0, bx1 = sl[0].start, sl[0].stop, sl[1].start, sl[1].stop
+        py0, px0 = max(0, by0 - 4), max(0, bx0 - 4)
+        py1, px1 = min(sh, by1 + 4), min(sw, bx1 + 4)
+        comp = ndimage.binary_fill_holes(lbl[py0:py1, px0:px1] == i)
+        rgba = crop_rgba(np.dstack([sub[py0:py1, px0:px1], smooth_alpha(comp)]), pad=1)
+        if rgba.shape[0] >= 14 and rgba.shape[1] >= 14:
+            out.append((rgba, False, None, (x0 + px0, y0 + py0, x0 + px1, y0 + py1)))
+    out.sort(key=lambda item: ((item[3][1] if item[3] else 0) // 80, item[3][0] if item[3] else 0))
+    return out
+
+
+def extract_manual_box(
+    src_rgba_full: np.ndarray,
+    box_norm: List[float],
+    bg_mode: str = "auto",
+    bg_tolerance: float = 20.0,
+) -> Tuple[np.ndarray, str, List[int]]:
+    """Extract a single sticker from a user-drawn normalized rectangle [x0, y0, x1, y1] on a source image."""
+    sh, sw = src_rgba_full.shape[:2]
+    nx0, ny0, nx1, ny1 = [float(np.clip(v, 0.0, 1.0)) for v in box_norm]
+    if nx1 < nx0:
+        nx0, nx1 = nx1, nx0
+    if ny1 < ny0:
+        ny0, ny1 = ny1, ny0
+    x0 = max(0, min(sw - 2, int(round(nx0 * sw))))
+    y0 = max(0, min(sh - 2, int(round(ny0 * sh))))
+    x1 = max(x0 + 8, min(sw, int(round(nx1 * sw))))
+    y1 = max(y0 + 8, min(sh, int(round(ny1 * sh))))
+    crop = src_rgba_full[y0:y1, x0:x1].copy()
+    rgb = crop[:, :, :3]
+    src_box = [x0, y0, x1, y1]
+
+    if bg_mode == "raw":
+        out = np.dstack([rgb, np.full(rgb.shape[:2], 255, dtype=np.uint8)])
+        return out, "rect", src_box
+
+    if bg_mode == "ai" and is_ai_available():
+        fg = ndimage.binary_fill_holes(ai_salient_mask(rgb, threshold=0.38))
+        fg = clean_small_specks(fg, min_area=max(30, int(rgb.shape[0] * rgb.shape[1] * 0.001)))
+        if np.any(fg):
+            out = crop_rgba(np.dstack([rgb, smooth_alpha(fg)]), pad=2)
+            return out, classify_shape(out), src_box
+
+    cleaned = clean_piece_background(crop, rule="unique", bg_tolerance=bg_tolerance)
+    return cleaned, classify_shape(cleaned), src_box
+
+
 def tune_piece_background(
     split_rgba: np.ndarray,
     rule: str = "unique",
@@ -1157,20 +1528,21 @@ def tune_piece_background(
     src_box: Optional[List[int]] = None,
     crop_expand: float = 0.0,
     max_preview_side: Optional[int] = None,
+    use_ai: bool = False,
+    wand_ops: Optional[List[dict]] = None,
+    brush_overlay_b64: Optional[str] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Per-sticker fine-tuning with interactive sliders.
+    """Per-sticker fine-tuning with interactive sliders, local u2netp AI, Magic Wand, and Restore/Erase Brush.
 
-    Returns (tuned_rgba, raw_crop_rgba) so the UI can also show a Before/Original comparison.
+    Returns (tuned_rgba, raw_crop_rgba) where both share the exact same canvas when brush/wand is used.
     """
-    # Build working raw RGBA crop (expand around src_box on original sheet if available & requested)
     work_rgba = split_rgba
     expanded_from_sheet = False
-    inner_box_rel = None  # (rx0, ry0, rx1, ry1) of original piece inside expanded crop
+    inner_box_rel = None
     if src_rgba_full is not None and src_box and len(src_box) == 4:
         sh, sw = src_rgba_full.shape[:2]
         x0, y0, x1, y1 = [int(v) for v in src_box]
         bw, bh = max(1, x1 - x0), max(1, y1 - y0)
-        # Always give at least a small 6% breathing room when re-segmenting from sheet so border median is pure bg
         exp_frac = max(0.06, min(0.35, float(crop_expand) / 100.0))
         dx = int(round(bw * exp_frac))
         dy = int(round(bh * exp_frac))
@@ -1181,7 +1553,6 @@ def tune_piece_background(
             expanded_from_sheet = True
             inner_box_rel = (x0 - nx0, y0 - ny0, x1 - nx0, y1 - ny0)
 
-    # Optional fast preview downscale (keeps live slider feedback snappy <60ms!)
     scale = 1.0
     if max_preview_side and max(work_rgba.shape[:2]) > max_preview_side:
         oh, ow = work_rgba.shape[:2]
@@ -1197,22 +1568,24 @@ def tune_piece_background(
     raw_view = np.dstack([rgb, np.full((h, w), 255, dtype=np.uint8)])
 
     if raw_mode or rule == "sheet":
-        return work_rgba.copy() if (keep_alpha and has_real_alpha(work_rgba)) else raw_view, raw_view
+        base_out = work_rgba.copy() if (keep_alpha and has_real_alpha(work_rgba)) else raw_view
+        return base_out, raw_view
 
-    # Compute foreground mask from either existing alpha (if native transparent PNG) or color flood-fill
-    if keep_alpha and has_real_alpha(work_rgba):
-        # Map tolerance (1..80) -> alpha cutoff threshold (1..220)
+    if use_ai and is_ai_available():
+        # Map tolerance slider (1..80) to AI confidence threshold (0.15..0.75)
+        ai_thresh = float(np.clip(0.15 + (bg_tolerance / 80.0) * 0.60, 0.12, 0.80))
+        fg = ai_salient_mask(rgb, threshold=ai_thresh)
+    elif keep_alpha and has_real_alpha(work_rgba):
         alpha_thresh = int(np.clip(round(bg_tolerance * 2.5), 2, 230))
         fg = work_rgba[:, :, 3] >= alpha_thresh
     else:
         tol = float(np.clip(bg_tolerance, 1.0, 90.0))
-        bg = flood_bg_mask(rgb, tol=tol)
+        bg = flood_bg_mask(rgb, tol=tol, edge_protect=True)
         fg = ~bg
 
-    # When expanded from a dense multi-sticker sheet, drop unrelated neighbor pieces touching outer border
+    # When expanded from a dense multi-sticker sheet, drop unrelated distant neighbors
     if expanded_from_sheet and inner_box_rel is not None:
         rx0, ry0, rx1, ry1 = inner_box_rel
-        # Allow a generous halo around the original piece (for recovered wings/feet) while excluding distant neighbors
         pad_x = max(6, int(round((rx1 - rx0) * 0.28)))
         pad_y = max(6, int(round((ry1 - ry0) * 0.28)))
         keep_zone = np.zeros((h, w), dtype=bool)
@@ -1227,7 +1600,10 @@ def tune_piece_background(
             if np.any(keep_mask):
                 fg = keep_mask
 
-    # Small speck threshold (0% = keep all tiny feet/wings/stars; 100% = strong dust removal)
+    # Apply Magic Wand clicks before speck filtering
+    if wand_ops:
+        fg = apply_magic_wand(rgb, fg, wand_ops)
+
     speck_frac = float(np.clip(min_speck_pct, 0.0, 100.0)) / 100.0
     if speck_frac > 0.0:
         min_speck = max(4, int(round(h * w * 0.004 * (speck_frac ** 1.6))))
@@ -1236,7 +1612,6 @@ def tune_piece_background(
     if fill_holes:
         fg = ndimage.binary_fill_holes(fg)
 
-    # Edge expansion / erosion in pixels (scaled proportionally in preview mode)
     adj = int(round(edge_adjust * scale))
     if adj > 0:
         fg = ndimage.binary_dilation(fg, structure=_disk_struct(min(20, adj)))
@@ -1245,11 +1620,17 @@ def tune_piece_background(
         if np.any(eroded):
             fg = eroded
 
+    # Apply user Restore/Erase brush strokes LAST so user manual painting ALWAYS wins!
+    if brush_overlay_b64:
+        fg = apply_brush_overlay(fg, brush_overlay_b64)
+
     if not np.any(fg):
-        # Never return a completely blank image; fallback to raw
         return raw_view, raw_view
 
     out_rgba = np.dstack([rgb, smooth_alpha(fg)])
+    # In preview mode keep uncropped canvas aligned 1:1 with raw_view so Magic Wand & Brush coordinates match!
+    if max_preview_side is not None:
+        return out_rgba, raw_view
     return crop_rgba(out_rgba, pad=2), raw_view
 
 
