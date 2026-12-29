@@ -1003,24 +1003,17 @@ input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px;
   max-height: 360px;
 }
 
-.canvas-wrap img {
+.tune-canvas {
   display: block;
   max-width: 100%;
   max-height: 360px;
-  object-fit: contain;
-  pointer-events: none;
-}
-
-.tune-canvas {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
+  width: auto;
+  height: auto;
   touch-action: none;
 }
 
 .tune-canvas.cursor-wand { cursor: crosshair; }
-.tune-canvas.cursor-brush { cursor: cell; }
+.tune-canvas.cursor-brush { cursor: none; }
 
 .tune-loading {
   position: absolute;

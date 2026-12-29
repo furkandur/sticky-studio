@@ -190,11 +190,11 @@
       <div class="card studio-toolbar">
         <div class="toolbar-row">
           <div class="view-switch" role="group" aria-label="Görünüm modu">
-            <button type="button" class="view-btn active" data-view="category">Kategoriye Göre</button>
-            <button type="button" class="view-btn" data-view="source">Sayfaya Göre</button>
+            <button type="button" class="view-btn active" data-view="source">Sayfaya Göre</button>
+            <button type="button" class="view-btn" data-view="category">Kategoriye Göre</button>
           </div>
 
-          <div class="filter-bar" id="studio-filter-bar">
+          <div class="filter-bar hidden" id="studio-filter-bar">
             <button class="filter-chip active" data-filter="all">Tümü (<span id="cnt-all">0</span>)</button>
             <button class="filter-chip" data-filter="unique"><span class="dot unique"></span> Unique (<span id="cnt-unique">0</span>)</button>
             <button class="filter-chip" data-filter="rect"><span class="dot rect"></span> Dörtgen (<span id="cnt-rect">0</span>)</button>
@@ -445,15 +445,15 @@
             </div>
             <div id="brush-opts" class="tool-sub-inner hidden">
               <span class="micro-inline">Fırça:</span>
-              <input id="brush-size" type="range" min="4" max="42" step="2" value="16" />
-              <span id="brush-size-val" class="slider-val">16 px</span>
-              <button type="button" id="brush-clear" class="btn btn-ghost btn-sm">Boyamayı Temizle</button>
+              <input id="brush-size" type="range" min="4" max="48" step="2" value="18" />
+              <span id="brush-size-val" class="slider-val">18 px</span>
+              <button type="button" id="brush-undo" class="btn btn-ghost btn-sm" disabled>↩ Geri Al</button>
+              <button type="button" id="brush-clear" class="btn btn-ghost btn-sm">Temizle</button>
             </div>
           </div>
 
           <div id="tune-stage" class="tune-stage checker">
             <div class="canvas-wrap" id="tune-canvas-wrap">
-              <img id="tune-img" alt="Sticker önizleme" draggable="false" />
               <canvas id="tune-canvas" class="tune-canvas"></canvas>
             </div>
             <span id="tune-loading" class="tune-loading hidden">Güncelleniyor…</span>
@@ -472,10 +472,10 @@
         <div class="tune-controls-col">
           <!-- Local AI toggle card -->
           <label class="ai-card" id="tune-ai-card">
-            <input id="tune-use-ai" type="checkbox" />
+            <input id="tune-use-ai" type="checkbox" checked />
             <div>
               <strong>✨ Yerel AI ile Kes (u2netp)</strong>
-              <div class="slider-hint">Desenli / puantiyeli / fotoğrafik arka planlar için (0 token, yerel)</div>
+              <div class="slider-hint">Varsayılan akıllı kesim (0 token, yerel) — kapatırsanız klasik renk kesimine geçer</div>
             </div>
           </label>
 
@@ -561,8 +561,8 @@
         <div class="bar-actions flex-wrap">
           <span class="micro-inline">Arka plan kesimi:</span>
           <select id="crop-bg-mode" style="width:auto;padding:6px 10px;font-size:0.82rem;">
-            <option value="auto" selected>Otomatik Temizle</option>
-            <option value="ai">✨ Yerel AI ile Kes</option>
+            <option value="ai" selected>✨ Yerel AI ile Kes</option>
+            <option value="auto">Klasik Renk Temizle</option>
             <option value="raw">Ham Dörtgen (Silme)</option>
           </select>
         </div>

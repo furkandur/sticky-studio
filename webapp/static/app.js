@@ -6,7 +6,7 @@ const state = {
   sources: [],        // [{ name, w, h, url, is_multi, estimated_count, default_mode }]
   sourceModes: {},    // { [name]: "split" | "single" | "sheet" | "ai" }
   stickers: [],       // [{ id, idx, source, rule, keep_alpha, has_src_box, tuned, tune, include, w, h, url }]
-  viewMode: "category", // "category" | "source"
+  viewMode: "source", // Default: "source" (Sayfaya Göre), optional "category"
   filter: "all",        // "all" | "unique" | "rect" | "sheet" | "excluded"
   pages: [],
 };
@@ -15,8 +15,14 @@ const tuneState = {
   id: null,
   tool: "view",       // "view" | "wand" | "restore" | "erase"
   showRaw: false,
-  previewUrl: "",
-  rawUrl: "",
+  baseImg: null,      // Loaded Image of server cutout (AI/slider/wand)
+  rawImg: null,       // Loaded Image of untouched raw RGB crop
+  maskCanvas: null,   // Offscreen solid #00ff00 (restore) / #ff0000 (erase) canvas
+  compCanvas: null,   // Offscreen compositor canvas
+  tempCanvas: null,   // Offscreen helper canvas for masking
+  brushHistory: [],   // Undo stack of maskCanvas ImageData snapshots
+  lastPt: null,       // Previous stroke point for smooth continuous lines
+  hoverPt: null,      // Live pointer position for crisp brush cursor ring
   wandOps: [],
   hasBrush: false,
   drawing: false,
@@ -125,7 +131,8 @@ function initThemeSwitcher() {
 /* ── Step 1: Sources & Per-Source Mode Selection ─────────────────── */
 
 function getSourceMode(src) {
-  return state.sourceModes[src.name] || src.default_mode || (src.is_multi ? "split" : "single");
+  const def = src.default_mode || (src.is_multi ? (state.aiAvailable ? "ai" : "split") : "single");
+  return state.sourceModes[src.name] || def;
 }
 
 function updateSourceSummary() {
@@ -174,10 +181,9 @@ function renderSources() {
         </div>
         <div class="src-foot">
           <select class="src-mode-select" data-mode-src="${escapeHtml(s.name)}" aria-label="İşlem türü">
-            <option value="split" ${mode === "split" ? "selected" : ""}>Parçalara Ayır</option>
-            <option value="single" ${mode === "single" ? "selected" : ""}>Tekil Temizle</option>
+            <option value="${state.aiAvailable ? "ai" : "split"}" ${(mode === "ai" || mode === "split") ? "selected" : ""}>${state.aiAvailable ? "✨ Parçalara Ayır (AI)" : "Parçalara Ayır"}</option>
+            <option value="single" ${mode === "single" ? "selected" : ""}>${state.aiAvailable ? "Tekil Temizle (AI)" : "Tekil Temizle"}</option>
             <option value="sheet" ${mode === "sheet" ? "selected" : ""}>Tam Sayfa Kalsın</option>
-            ${state.aiAvailable ? `<option value="ai" ${mode === "ai" ? "selected" : ""}>✨ AI ile Ayır</option>` : ""}
           </select>
           <div class="src-meta" title="${escapeHtml(s.name)}">${s.w}×${s.h} · ${escapeHtml(s.name)}</div>
         </div>
@@ -443,8 +449,7 @@ function renderStudio() {
           </div>
           <div class="bar-actions flex-wrap">
             <button type="button" class="btn btn-ghost btn-sm" data-open-crop="${escapeHtml(src.name)}">✂ Kutuyla Kes</button>
-            ${state.aiAvailable ? `<button type="button" class="btn btn-ghost btn-sm" data-reproc-src="${escapeHtml(src.name)}" data-reproc-mode="ai">✨ AI Ayır</button>` : ""}
-            <button type="button" class="btn btn-ghost btn-sm" data-reproc-src="${escapeHtml(src.name)}" data-reproc-mode="split">Yeniden Ayır</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-reproc-src="${escapeHtml(src.name)}" data-reproc-mode="${state.aiAvailable ? "ai" : "split"}">${state.aiAvailable ? "✨ Yeniden Ayır (AI)" : "Yeniden Ayır"}</button>
             <button type="button" class="btn btn-ghost btn-sm" data-reproc-src="${escapeHtml(src.name)}" data-reproc-mode="sheet">Tam Sayfa Yap</button>
           </div>
         </div>
@@ -507,7 +512,187 @@ async function reprocessSingleSource(sourceName, mode) {
   }
 }
 
-/* ── Interactive Sticker Editor Modal (Sliders + AI + Wand + Brush) ─ */
+/* ── Interactive Sticker Editor Modal (60fps WYSIWYG Brush + AI + Wand) ─ */
+
+function ensureOffscreenCanvases(w, h) {
+  if (!tuneState.maskCanvas) tuneState.maskCanvas = document.createElement("canvas");
+  if (!tuneState.compCanvas) tuneState.compCanvas = document.createElement("canvas");
+  if (!tuneState.tempCanvas) tuneState.tempCanvas = document.createElement("canvas");
+
+  if (tuneState.maskCanvas.width !== w || tuneState.maskCanvas.height !== h) {
+    let prev = null;
+    if (tuneState.hasBrush && tuneState.maskCanvas.width > 0 && tuneState.maskCanvas.height > 0) {
+      prev = document.createElement("canvas");
+      prev.width = tuneState.maskCanvas.width;
+      prev.height = tuneState.maskCanvas.height;
+      prev.getContext("2d").drawImage(tuneState.maskCanvas, 0, 0);
+    }
+    tuneState.maskCanvas.width = w;
+    tuneState.maskCanvas.height = h;
+    if (prev) {
+      const mctx = tuneState.maskCanvas.getContext("2d");
+      mctx.imageSmoothingEnabled = false;
+      mctx.drawImage(prev, 0, 0, w, h);
+    }
+    tuneState.brushHistory = [];
+    updateBrushUndoBtn();
+  }
+  if (tuneState.compCanvas.width !== w || tuneState.compCanvas.height !== h) {
+    tuneState.compCanvas.width = w;
+    tuneState.compCanvas.height = h;
+  }
+  if (tuneState.tempCanvas.width !== w || tuneState.tempCanvas.height !== h) {
+    tuneState.tempCanvas.width = w;
+    tuneState.tempCanvas.height = h;
+  }
+}
+
+function updateBrushUndoBtn() {
+  const btn = $("brush-undo");
+  if (btn) btn.disabled = tuneState.brushHistory.length === 0;
+}
+
+function clearBrushCanvas() {
+  if (tuneState.maskCanvas) {
+    tuneState.maskCanvas.getContext("2d").clearRect(0, 0, tuneState.maskCanvas.width, tuneState.maskCanvas.height);
+  }
+  tuneState.hasBrush = false;
+  tuneState.brushHistory = [];
+  updateBrushUndoBtn();
+  renderTuneCanvas();
+}
+
+function pushBrushUndo() {
+  if (!tuneState.maskCanvas || !tuneState.maskCanvas.width) return;
+  const ctx = tuneState.maskCanvas.getContext("2d");
+  tuneState.brushHistory.push(ctx.getImageData(0, 0, tuneState.maskCanvas.width, tuneState.maskCanvas.height));
+  if (tuneState.brushHistory.length > 25) tuneState.brushHistory.shift();
+  updateBrushUndoBtn();
+}
+
+function undoBrushStroke() {
+  if (!tuneState.brushHistory.length || !tuneState.maskCanvas) return;
+  const snap = tuneState.brushHistory.pop();
+  const ctx = tuneState.maskCanvas.getContext("2d");
+  ctx.putImageData(snap, 0, 0);
+  // Check if any painted pixels remain
+  const d = snap.data;
+  let any = false;
+  for (let i = 3; i < d.length; i += 4) {
+    if (d[i] > 10) { any = true; break; }
+  }
+  tuneState.hasBrush = any;
+  updateBrushUndoBtn();
+  renderTuneCanvas();
+}
+
+function loadImageAsync(url) {
+  return new Promise((resolve, reject) => {
+    const im = new Image();
+    im.onload = () => resolve(im);
+    im.onerror = reject;
+    im.src = url;
+  });
+}
+
+function renderTuneCanvas() {
+  const canvas = $("tune-canvas");
+  if (!canvas) return;
+  const base = tuneState.baseImg;
+  const raw = tuneState.rawImg;
+  if (!base && !raw) return;
+
+  const w = (base && base.naturalWidth) || (raw && raw.naturalWidth) || 320;
+  const h = (base && base.naturalHeight) || (raw && raw.naturalHeight) || 320;
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  ensureOffscreenCanvases(w, h);
+
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, w, h);
+
+  if (tuneState.showRaw && raw) {
+    ctx.drawImage(raw, 0, 0, w, h);
+    return;
+  }
+
+  // When Restore brush is active, show a 26% ghost of the raw original behind transparency so missing feet/wings are visible!
+  if (tuneState.tool === "restore" && raw) {
+    ctx.save();
+    ctx.globalAlpha = 0.26;
+    ctx.drawImage(raw, 0, 0, w, h);
+    ctx.restore();
+  }
+
+  // Composite real live cutout: baseImg - red erase mask + green restore pixels from rawImg!
+  const cctx = tuneState.compCanvas.getContext("2d");
+  cctx.clearRect(0, 0, w, h);
+  if (base) cctx.drawImage(base, 0, 0, w, h);
+
+  if (tuneState.hasBrush && tuneState.maskCanvas) {
+    const mData = tuneState.maskCanvas.getContext("2d").getImageData(0, 0, w, h).data;
+    const tctx = tuneState.tempCanvas.getContext("2d");
+
+    // 1. Apply Red Erase strokes directly as real transparency
+    const eraseImg = tctx.createImageData(w, h);
+    const restoreImg = tctx.createImageData(w, h);
+    let hasErase = false;
+    let hasRestore = false;
+    for (let i = 0; i < mData.length; i += 4) {
+      if (mData[i + 3] > 32) {
+        if (mData[i] > 130 && mData[i + 1] < 120) {
+          eraseImg.data[i + 3] = 255;
+          hasErase = true;
+        } else if (mData[i + 1] > 130 && mData[i] < 120) {
+          restoreImg.data[i + 3] = 255;
+          hasRestore = true;
+        }
+      }
+    }
+
+    if (hasErase) {
+      tctx.clearRect(0, 0, w, h);
+      tctx.putImageData(eraseImg, 0, 0);
+      cctx.save();
+      cctx.globalCompositeOperation = "destination-out";
+      cctx.drawImage(tuneState.tempCanvas, 0, 0);
+      cctx.restore();
+    }
+
+    if (hasRestore && raw) {
+      tctx.clearRect(0, 0, w, h);
+      tctx.putImageData(restoreImg, 0, 0);
+      tctx.save();
+      tctx.globalCompositeOperation = "source-in";
+      tctx.drawImage(raw, 0, 0, w, h);
+      tctx.restore();
+      cctx.drawImage(tuneState.tempCanvas, 0, 0);
+    }
+  }
+
+  ctx.drawImage(tuneState.compCanvas, 0, 0);
+
+  // Crisp live brush cursor ring so user sees exact brush diameter on canvas
+  if ((tuneState.tool === "restore" || tuneState.tool === "erase") && tuneState.hoverPt) {
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = w / Math.max(1, rect.width);
+    const r = ((parseFloat($("brush-size").value) || 18) * 0.5) * scaleX;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(tuneState.hoverPt.px, tuneState.hoverPt.py, Math.max(2, r), 0, Math.PI * 2);
+    ctx.strokeStyle = tuneState.tool === "restore" ? "#22c55e" : "#ef4444";
+    ctx.lineWidth = Math.max(1.5, 2 * scaleX);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(tuneState.hoverPt.px, tuneState.hoverPt.py, Math.max(1, r - scaleX), 0, Math.PI * 2);
+    ctx.strokeStyle = "rgba(255,255,255,0.85)";
+    ctx.lineWidth = Math.max(1, 1 * scaleX);
+    ctx.stroke();
+    ctx.restore();
+  }
+}
 
 function setEditorTool(tool) {
   tuneState.tool = tool;
@@ -527,44 +712,16 @@ function setEditorTool(tool) {
   brushOpts.classList.toggle("hidden", tool !== "restore" && tool !== "erase");
 
   const tips = {
-    view: "Slider veya AI ile kesimi ayarlayın",
+    view: "AI ve sliderlarla kesimi anlık ayarlayın",
     wand: "Silmek istediğiniz arka plan rengine / puantiyeye tıklayın",
-    restore: "Yeşil fırça ile kesilen ayağı / kanadı geri boyayın",
-    erase: "Kırmızı fırça ile kalan arka plan lekesini silin",
+    restore: "Hayalet orijinal üstünden boyayın — eksik ayak/kanat anında geri gelir!",
+    erase: "Fazla kalan lekelerin üstünden geçerek anında silin",
   };
   $("tool-tip-text").textContent = tips[tool] || "";
+  renderTuneCanvas();
 }
 
-function clearBrushCanvas() {
-  const canvas = $("tune-canvas");
-  const ctx = canvas.getContext("2d");
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  tuneState.hasBrush = false;
-}
-
-function syncBrushCanvasSize() {
-  const img = $("tune-img");
-  const canvas = $("tune-canvas");
-  const w = img.naturalWidth || 320;
-  const h = img.naturalHeight || 320;
-  if (canvas.width !== w || canvas.height !== h) {
-    // Preserve previous brush strokes if resizing slightly
-    let prev = null;
-    if (tuneState.hasBrush && canvas.width > 0 && canvas.height > 0) {
-      prev = document.createElement("canvas");
-      prev.width = canvas.width;
-      prev.height = canvas.height;
-      prev.getContext("2d").drawImage(canvas, 0, 0);
-    }
-    canvas.width = w;
-    canvas.height = h;
-    if (prev) {
-      canvas.getContext("2d").drawImage(prev, 0, 0, w, h);
-    }
-  }
-}
-
-function readTuneFormValues() {
+function readTuneFormValues(includeBrush = false) {
   return {
     bg_tolerance: parseFloat($("tune-tol").value) || 20,
     edge_adjust: parseInt($("tune-edge").value, 10) || 0,
@@ -574,12 +731,14 @@ function readTuneFormValues() {
     raw_mode: $("tune-raw-mode").checked,
     use_ai: $("tune-use-ai").checked,
     wand_ops: tuneState.wandOps,
-    brush_overlay_b64: tuneState.hasBrush ? $("tune-canvas").toDataURL("image/png") : null,
+    brush_overlay_b64: (includeBrush && tuneState.hasBrush && tuneState.maskCanvas)
+      ? tuneState.maskCanvas.toDataURL("image/png")
+      : null,
   };
 }
 
 function updateTuneSliderLabels() {
-  const v = readTuneFormValues();
+  const v = readTuneFormValues(false);
   $("tune-tol-val").textContent = `${Math.round(v.bg_tolerance)}`;
   $("tune-edge-val").textContent = `${v.edge_adjust > 0 ? "+" : ""}${v.edge_adjust} px`;
   $("tune-speck-val").textContent = `${Math.round(v.min_speck_pct)}%`;
@@ -588,15 +747,8 @@ function updateTuneSliderLabels() {
 }
 
 function renderTuneImageDisplay() {
-  const img = $("tune-img");
-  const btn = $("tune-compare-btn");
-  if (tuneState.showRaw && tuneState.rawUrl) {
-    img.src = tuneState.rawUrl;
-    btn.textContent = "Sonucu Gör";
-  } else if (tuneState.previewUrl) {
-    img.src = tuneState.previewUrl;
-    btn.textContent = "Orijinali Gör";
-  }
+  $("tune-compare-btn").textContent = tuneState.showRaw ? "Sonucu Gör" : "Orijinali Gör";
+  renderTuneCanvas();
 }
 
 async function fetchTunePreview(includeRaw = false) {
@@ -604,20 +756,25 @@ async function fetchTunePreview(includeRaw = false) {
   const seq = ++tuneState.reqSeq;
   $("tune-loading").classList.remove("hidden");
   try {
-    const vals = readTuneFormValues();
+    // Request base cutout WITHOUT brush (we composite brush live at 60fps on client for crisp WYSIWYG!)
+    const vals = readTuneFormValues(false);
     const data = await apiJson("/api/tune-sticker", {
       method: "POST",
       body: JSON.stringify({
         session_id: state.sessionId,
         id: tuneState.id,
         ...vals,
-        include_raw: includeRaw,
+        include_raw: includeRaw || !tuneState.rawImg,
         save: false,
       }),
     });
     if (seq !== tuneState.reqSeq) return;
-    tuneState.previewUrl = data.preview_url;
-    if (data.raw_url) tuneState.rawUrl = data.raw_url;
+    const loads = [loadImageAsync(data.preview_url)];
+    if (data.raw_url) loads.push(loadImageAsync(data.raw_url));
+    const imgs = await Promise.all(loads);
+    if (seq !== tuneState.reqSeq) return;
+    tuneState.baseImg = imgs[0];
+    if (imgs[1]) tuneState.rawImg = imgs[1];
     $("tune-dims").textContent = `${data.w}×${data.h}`;
     $("tune-crop-wrap").classList.toggle("hidden", !data.has_src_box);
     renderTuneImageDisplay();
@@ -639,8 +796,9 @@ function openTuneModal(id) {
   if (!st) return;
   tuneState.id = id;
   tuneState.showRaw = false;
-  tuneState.previewUrl = `${st.url}?t=${Date.now()}`;
-  tuneState.rawUrl = "";
+  tuneState.baseImg = null;
+  tuneState.rawImg = null;
+  tuneState.hoverPt = null;
   const saved = st.tune || {};
   tuneState.wandOps = Array.isArray(saved.wand_ops) ? saved.wand_ops.map((x) => ({ ...x })) : [];
   clearBrushCanvas();
@@ -653,14 +811,14 @@ function openTuneModal(id) {
   $("tune-crop").value = saved.crop_expand !== undefined ? saved.crop_expand : 0;
   $("tune-fill-holes").checked = saved.fill_holes !== undefined ? saved.fill_holes : true;
   $("tune-raw-mode").checked = saved.raw_mode !== undefined ? saved.raw_mode : false;
-  $("tune-use-ai").checked = saved.use_ai !== undefined ? saved.use_ai : false;
+  // Default AI ON whenever available!
+  $("tune-use-ai").checked = saved.use_ai !== undefined ? saved.use_ai : state.aiAvailable;
   $("tune-ai-card").classList.toggle("hidden", !state.aiAvailable);
 
   $("tune-crop-wrap").classList.toggle("hidden", !st.has_src_box);
   $("tune-modal-title").textContent = `Düzenle · ${st.source}`;
   $("tune-dims").textContent = `${st.w}×${st.h}`;
   $("tune-compare-btn").textContent = "Orijinali Gör";
-  $("tune-img").src = tuneState.previewUrl;
   $("tune-stage").className = `tune-stage ${$("tune-checker").checked ? "checker" : ""}`;
   updateTuneSliderLabels();
   $("tune-modal").classList.remove("hidden");
@@ -671,6 +829,7 @@ function openTuneModal(id) {
 function closeTuneModal() {
   if (tuneState.timer) clearTimeout(tuneState.timer);
   tuneState.id = null;
+  tuneState.hoverPt = null;
   $("tune-modal").classList.add("hidden");
 }
 
@@ -680,7 +839,7 @@ async function saveTuneModal(reset = false) {
   $("tune-loading").classList.remove("hidden");
   $("tune-save").disabled = true;
   try {
-    const vals = readTuneFormValues();
+    const vals = readTuneFormValues(true);
     const globalTol = parseFloat($("opt-bg-tol").value) || 20;
     const data = await apiJson("/api/tune-sticker", {
       method: "POST",
@@ -698,7 +857,6 @@ async function saveTuneModal(reset = false) {
       item.tuned = data.tuned;
       item.tune = data.tune;
     }
-    // Update card thumbnail IN-PLACE (zero scroll jump!)
     const card = $("studio-container").querySelector(`.st-card[data-id="${CSS.escape(id)}"]`);
     if (card) {
       const img = card.querySelector("img");
@@ -717,34 +875,51 @@ async function saveTuneModal(reset = false) {
 }
 
 function initTuneCanvasEvents() {
-  const img = $("tune-img");
   const canvas = $("tune-canvas");
-  img.addEventListener("load", syncBrushCanvasSize);
 
   const getRelPoint = (e) => {
     const rect = canvas.getBoundingClientRect();
-    const cx = e.clientX !== undefined ? e.clientX : (e.touches && e.touches[0] ? e.touches[0].clientX : 0);
-    const cy = e.clientY !== undefined ? e.clientY : (e.touches && e.touches[0] ? e.touches[0].clientY : 0);
-    const nx = Math.max(0, Math.min(1, (cx - rect.left) / Math.max(1, rect.width)));
-    const ny = Math.max(0, Math.min(1, (cy - rect.top) / Math.max(1, rect.height)));
+    const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
     return { nx, ny, px: nx * canvas.width, py: ny * canvas.height };
   };
 
-  const paintDot = (px, py) => {
-    const ctx = canvas.getContext("2d");
-    const r = (parseFloat($("brush-size").value) || 16) * (canvas.width / Math.max(1, canvas.getBoundingClientRect().width));
-    ctx.beginPath();
-    ctx.arc(px, py, Math.max(2, r * 0.5), 0, Math.PI * 2);
-    ctx.fillStyle = tuneState.tool === "restore" ? "rgba(34, 197, 94, 0.72)" : "rgba(239, 68, 68, 0.72)";
-    ctx.fill();
+  const paintStroke = (fromPt, toPt) => {
+    if (!tuneState.maskCanvas || !canvas.width) return;
+    const mctx = tuneState.maskCanvas.getContext("2d");
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = canvas.width / Math.max(1, rect.width);
+    const widthPx = Math.max(2, (parseFloat($("brush-size").value) || 18) * scaleX);
+    mctx.save();
+    mctx.globalCompositeOperation = "source-over";
+    // Solid pure green (#00ff00) for Restore, solid pure red (#ff0000) for Erase — zero muddying!
+    mctx.strokeStyle = tuneState.tool === "restore" ? "#00ff00" : "#ff0000";
+    mctx.fillStyle = mctx.strokeStyle;
+    mctx.lineWidth = widthPx;
+    mctx.lineCap = "round";
+    mctx.lineJoin = "round";
+    mctx.beginPath();
+    if (fromPt) {
+      mctx.moveTo(fromPt.px, fromPt.py);
+      mctx.lineTo(toPt.px, toPt.py);
+      mctx.stroke();
+    } else {
+      mctx.arc(toPt.px, toPt.py, widthPx * 0.5, 0, Math.PI * 2);
+      mctx.fill();
+    }
+    mctx.restore();
     tuneState.hasBrush = true;
+    renderTuneCanvas();
   };
 
-  const onDown = (e) => {
-    if (tuneState.tool === "view") return;
+  canvas.addEventListener("pointerdown", (e) => {
+    if (tuneState.tool === "view" || !canvas.width) return;
     e.preventDefault();
-    syncBrushCanvasSize();
+    if (canvas.setPointerCapture) {
+      try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+    }
     const pt = getRelPoint(e);
+    tuneState.hoverPt = pt;
     if (tuneState.tool === "wand") {
       tuneState.wandOps.push({
         x: pt.nx,
@@ -755,26 +930,36 @@ function initTuneCanvasEvents() {
       fetchTunePreview(false);
       return;
     }
+    pushBrushUndo();
     tuneState.drawing = true;
-    paintDot(pt.px, pt.py);
-  };
+    tuneState.lastPt = pt;
+    paintStroke(null, pt);
+  });
 
-  const onMove = (e) => {
-    if (!tuneState.drawing) return;
-    e.preventDefault();
+  canvas.addEventListener("pointermove", (e) => {
+    if (!canvas.width) return;
     const pt = getRelPoint(e);
-    paintDot(pt.px, pt.py);
-  };
+    tuneState.hoverPt = pt;
+    if (tuneState.drawing) {
+      e.preventDefault();
+      paintStroke(tuneState.lastPt, pt);
+      tuneState.lastPt = pt;
+    } else if (tuneState.tool === "restore" || tuneState.tool === "erase") {
+      renderTuneCanvas();
+    }
+  });
 
-  const onUp = () => {
+  canvas.addEventListener("pointerleave", () => {
+    tuneState.hoverPt = null;
+    if (!tuneState.drawing) renderTuneCanvas();
+  });
+
+  window.addEventListener("pointerup", () => {
     if (!tuneState.drawing) return;
     tuneState.drawing = false;
-    fetchTunePreview(false);
-  };
-
-  canvas.addEventListener("pointerdown", onDown);
-  window.addEventListener("pointermove", onMove);
-  window.addEventListener("pointerup", onUp);
+    tuneState.lastPt = null;
+    renderTuneCanvas();
+  });
 }
 
 /* ── Manual Box Crop Modal ───────────────────────────────────────── */
@@ -1041,8 +1226,8 @@ async function init() {
     });
     updateSourceSummary();
   };
-  $("btn-role-auto").addEventListener("click", () => applyBulkSourceMode((s) => s.default_mode || (s.is_multi ? "split" : "single")));
-  $("btn-role-all-split").addEventListener("click", () => applyBulkSourceMode(() => "split"));
+  $("btn-role-auto").addEventListener("click", () => applyBulkSourceMode((s) => s.default_mode || (s.is_multi ? (state.aiAvailable ? "ai" : "split") : "single")));
+  $("btn-role-all-split").addEventListener("click", () => applyBulkSourceMode(() => (state.aiAvailable ? "ai" : "split")));
   $("btn-role-all-sheet").addEventListener("click", () => applyBulkSourceMode(() => "sheet"));
 
   const dz = $("dropzone");
@@ -1112,11 +1297,12 @@ async function init() {
     tuneState.wandOps.pop();
     fetchTunePreview(false);
   });
-  $("brush-size").addEventListener("input", updateTuneSliderLabels);
-  $("brush-clear").addEventListener("click", () => {
-    clearBrushCanvas();
-    fetchTunePreview(false);
+  $("brush-size").addEventListener("input", () => {
+    updateTuneSliderLabels();
+    renderTuneCanvas();
   });
+  $("brush-undo").addEventListener("click", undoBrushStroke);
+  $("brush-clear").addEventListener("click", clearBrushCanvas);
   ["tune-tol", "tune-edge", "tune-speck"].forEach((id) => {
     $(id).addEventListener("input", () => scheduleTunePreview(false));
   });

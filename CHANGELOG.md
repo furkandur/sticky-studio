@@ -4,6 +4,15 @@ Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini taki
 
 ## [Unreleased]
 
+## [2.0.1] — 2026-12-29
+### Değiştirildi
+- **Varsayılan AI Ayırma ve Kesim:** Çoklu sayfa ayırma (`2×2` parçalı `u2netp` AI + yoğun sayfa akıllı geri dönüşü), tekil sticker temizliği, manuel kutu kesimi ve sticker düzenleyici varsayılan olarak yerel AI (`u2netp`, 0 token) kullanacak şekilde güncellendi.
+- **Varsayılan Atölye Görünümü:** Adım 2 (*Sticker Atölyesi*) artık doğrudan **Sayfaya Göre** gruplu görünümle açılıyor.
+
+### Düzeltildi
+- **Gerçek Zamanlı 60 FPS WYSIWYG Fırça:** Eski yeşil/kırmızı opak boya katmanı kaldırıldı; **Silgi** ile boyanan alanlar anında şeffaf hale gelirken **Geri Getir** modunda %26 saydam orijinal alt katman (hayalet kılavuz) üzerinde eksik ayak/kanat pikselleri doğrudan gerçek renkleriyle boyanıyor; adım adım **↩ Geri Al** geçmişi eklendi.
+- **Mobil Araç Çubuğu Taşması:** `390px` mobil ekranlarda Adım 2 araç çubuğundaki yatay taşma giderildi.
+
 ## [2.0.0] — 2026-12-29
 ### Değiştirildi
 - **3 Adımlı Sadeleştirilmiş Stüdyo Akışı:** Eski 4 adımlı (2A/2B/3 tekrarına düşen) yapı; **1. Görselleri Topla (sayfa rolü seçimiyle)** → **2. Sticker Atölyesi (tek birleşik şeffaf kontrol + düzenleyici)** → **3. Baskı Sayfaları** olarak yeniden tasarlandı.

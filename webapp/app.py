@@ -473,7 +473,7 @@ class StickyHandler(BaseHTTPRequestHandler):
                             "url": f"/api/session/{sid}/file/sources/{src.name}",
                             "is_multi": is_multi,
                             "estimated_count": int(info.get("estimated_count", 1)),
-                            "default_mode": "split" if is_multi else "single",
+                            "default_mode": ("ai" if is_ai_available() else "split") if is_multi else "single",
                         }
                     except Exception:
                         return None
@@ -514,7 +514,8 @@ class StickyHandler(BaseHTTPRequestHandler):
                 import numpy as np
 
                 def process_source(src: Path):
-                    mode = str(source_modes.get(src.name, "split"))
+                    default_m = "ai" if is_ai_available() else "split"
+                    mode = str(source_modes.get(src.name, default_m))
                     try:
                         if mode == "sheet":
                             arr = np.array(Image.open(src).convert("RGBA"))
@@ -527,8 +528,23 @@ class StickyHandler(BaseHTTPRequestHandler):
                                 "already_cleaned": False,
                                 "src_box": None,
                             }], False, None)
-                        if mode == "ai":
+                        if mode in ("ai", "split") and is_ai_available():
                             arr = np.array(Image.open(src).convert("RGBA"))
+                            # Already-transparent multi-component PNGs preserve their native alpha
+                            if float((arr[:, :, 3] < 128).mean()) > 0.02:
+                                pieces, suspect = split_and_classify_image(src, split_multi=True, min_area=min_area)
+                                out_items = []
+                                for item in pieces:
+                                    item["cleaned"] = clean_piece_background(
+                                        item["rgba"], rule=item["rule"],
+                                        keep_alpha=bool(item.get("keep_alpha", False)),
+                                        already_cleaned=bool(item.get("already_cleaned", False)),
+                                        remove_bg=remove_bg, bg_tolerance=bg_tolerance,
+                                        preserve_alpha=preserve_alpha, source_name=src.name,
+                                        use_ai=True,
+                                    )
+                                    out_items.append(item)
+                                return (src.name, out_items, suspect, None)
                             raw_ai = ai_split_sheet(arr[:, :, :3], min_area=min_area)
                             out_items = []
                             for rgba, ka, fr, sbox in raw_ai:
@@ -543,16 +559,15 @@ class StickyHandler(BaseHTTPRequestHandler):
                                     "src_box": list(sbox) if sbox else None,
                                 })
                             if not out_items:
-                                # Fallback to single AI cutout
                                 pieces, suspect = split_and_classify_image(src, split_multi=False, min_area=min_area)
                                 for item in pieces:
-                                    cleaned = clean_piece_background(
+                                    item["cleaned"] = clean_piece_background(
                                         item["rgba"], rule=item["rule"],
                                         keep_alpha=item["keep_alpha"], already_cleaned=item["already_cleaned"],
                                         remove_bg=remove_bg, bg_tolerance=bg_tolerance,
                                         preserve_alpha=preserve_alpha, source_name=src.name,
+                                        use_ai=True,
                                     )
-                                    item["cleaned"] = cleaned
                                     out_items.append(item)
                                 return (src.name, out_items, suspect, None)
                             return (src.name, out_items, False, None)
@@ -570,6 +585,7 @@ class StickyHandler(BaseHTTPRequestHandler):
                                 bg_tolerance=bg_tolerance,
                                 preserve_alpha=preserve_alpha,
                                 source_name=src.name,
+                                use_ai=True,
                             )
                             item["cleaned"] = cleaned
                             out_items.append(item)
@@ -657,7 +673,7 @@ class StickyHandler(BaseHTTPRequestHandler):
                 data = self._read_json()
                 sid = data.get("session_id", "")
                 src_name = str(data.get("source", ""))
-                mode = str(data.get("mode", "split"))
+                mode = str(data.get("mode", "ai"))
                 min_area = int(data.get("min_area", 1200))
                 bg_tolerance = float(data.get("bg_tolerance", 20.0))
                 if not SAFE_NAME_RE.match(src_name):
@@ -761,7 +777,7 @@ class StickyHandler(BaseHTTPRequestHandler):
                 sid = data.get("session_id", "")
                 src_name = str(data.get("source", ""))
                 box = data.get("box")
-                bg_mode = str(data.get("bg_mode", "auto"))
+                bg_mode = str(data.get("bg_mode", "ai"))
                 bg_tolerance = float(data.get("bg_tolerance", 20.0))
                 if not SAFE_NAME_RE.match(src_name) or not isinstance(box, list) or len(box) != 4:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Geçersiz kırpma kutusu veya kaynak adı."})

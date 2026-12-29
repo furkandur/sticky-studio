@@ -103,6 +103,26 @@ def ai_salient_mask(rgb: np.ndarray, threshold: float = 0.38) -> np.ndarray:
     prob = ai_salient_prob(rgb)
     return prob >= float(np.clip(threshold, 0.05, 0.92))
 
+
+def ai_tiled_prob(rgb: np.ndarray) -> np.ndarray:
+    """Run u2netp on 2x2 overlapping tiles + full image for crisp multi-sticker separation."""
+    h, w = rgb.shape[:2]
+    full_p = ai_salient_prob(rgb)
+    if max(h, w) < 580:
+        return full_p
+    acc = np.zeros((h, w), dtype=np.float32)
+    wt = np.zeros((h, w), dtype=np.float32)
+    ov_y, ov_x = int(h * 0.08), int(w * 0.08)
+    ys = [(0, h // 2 + ov_y), (max(0, h // 2 - ov_y), h)]
+    xs = [(0, w // 2 + ov_x), (max(0, w // 2 - ov_x), w)]
+    for y0, y1 in ys:
+        for x0, x1 in xs:
+            tp = ai_salient_prob(rgb[y0:y1, x0:x1])
+            acc[y0:y1, x0:x1] += tp
+            wt[y0:y1, x0:x1] += 1.0
+    tile_p = acc / np.maximum(wt, 1.0)
+    return np.maximum(tile_p * 0.78 + full_p * 0.22, np.minimum(tile_p, full_p))
+
 # Known specialized layouts from the user's existing pins/ collection (still works generally on any upload!)
 KNOWN_GRIDS = {
     "003_859061697722439295.jpg": (3, 4, (0, 1536), (0, 2048), 0),
@@ -1318,6 +1338,7 @@ def clean_piece_background(
     bg_tolerance: float = 20.0,
     preserve_alpha: bool = True,
     source_name: str = "",
+    use_ai: bool = True,
 ) -> np.ndarray:
     """Step 3: Clean background using the user-confirmed 'rect', 'unique', or 'sheet' classification."""
     # Full sheet ('sheet' / Tam Sayfa): ALWAYS keep the entire sheet intact (never strip background!)
@@ -1359,7 +1380,23 @@ def clean_piece_background(
                 return np.dstack([crop_rgb, crop_a])
         return np.dstack([rgb, np.full(rgb.shape[:2], 255, dtype=np.uint8)])
 
-    # User confirmed UNIQUE: remove background cleanly!
+    # User confirmed UNIQUE: AI-first local u2netp cutout when available!
+    if use_ai and is_ai_available():
+        try:
+            ai_thresh = float(np.clip(0.18 + (bg_tolerance / 80.0) * 0.48, 0.16, 0.72))
+            ai_fg = ai_salient_mask(rgb, threshold=ai_thresh)
+            frac = float(ai_fg.mean())
+            if 0.03 <= frac <= 0.96:
+                min_body = max(80, int(rgb.shape[0] * rgb.shape[1] * 0.0005))
+                main_fg = clean_small_specks(ai_fg, min_area=min_body)
+                attach_r = max(6, min(16, int(min(rgb.shape[:2]) * 0.025)))
+                fg = _recover_nearby_details(main_fg, ai_fg, max_dist=attach_r, min_detail_area=8)
+                fg = ndimage.binary_fill_holes(fg)
+                if np.any(fg):
+                    return crop_rgba(np.dstack([rgb, smooth_alpha(fg)]), pad=2)
+        except Exception:
+            pass
+
     if source_name == "043_859061697722437709.jpg":
         r, g = rgb[:, :, 0].astype(np.float32), rgb[:, :, 1].astype(np.float32)
         seed_pink = clean_small_specks((r - g) > 14, min_area=2000)
@@ -1446,37 +1483,52 @@ def apply_brush_overlay(fg: np.ndarray, brush_overlay_b64: Optional[str]) -> np.
 
 
 def ai_split_sheet(rgb: np.ndarray, min_area: int = 1200) -> List[Tuple[np.ndarray, bool, Optional[str], Optional[Tuple[int, int, int, int]]]]:
-    """Use local u2netp AI salient segmentation to extract multiple stickers from complex/patterned sheets."""
+    """AI-first multi-sticker sheet splitter powered by tiled u2netp ONNX + smart fallback for ultra-dense sheets.
+
+    Runs 2x2 tiled u2netp salient segmentation (excels on patterned/polka-dot/textured sheets).
+    On ultra-dense 20+ sticker grids where tiled AI merges tight neighbors, uses smart boxes
+    and refines non-white-ring pieces cleanly.
+    """
     h, w = rgb.shape[:2]
     x0, y0, x1, y1 = _detect_inner_frame_crop(rgb)
     sub = rgb[y0:y1, x0:x1]
     sh, sw = sub.shape[:2]
-    prob = ai_salient_prob(sub)
-    fg = prob >= 0.36
-    fg = ndimage.binary_fill_holes(fg)
-    min_c = max(min_area, int(sh * sw * 0.003))
-    fg = clean_small_specks(fg, min_area=min_c)
-    fg = _split_oversized_blobs(fg, min_c)
-    lbl, n = ndimage.label(fg, structure=np.ones((3, 3)))
-    counts = np.bincount(lbl.ravel())
-    slices = ndimage.find_objects(lbl)
-    out = []
-    for i in range(1, n + 1):
-        area = int(counts[i])
-        if area < min_c or area > int(sh * sw * 0.78):
-            continue
-        sl = slices[i - 1]
-        if not sl:
-            continue
-        by0, by1, bx0, bx1 = sl[0].start, sl[0].stop, sl[1].start, sl[1].stop
-        py0, px0 = max(0, by0 - 4), max(0, bx0 - 4)
-        py1, px1 = min(sh, by1 + 4), min(sw, bx1 + 4)
-        comp = ndimage.binary_fill_holes(lbl[py0:py1, px0:px1] == i)
-        rgba = crop_rgba(np.dstack([sub[py0:py1, px0:px1], smooth_alpha(comp)]), pad=1)
-        if rgba.shape[0] >= 14 and rgba.shape[1] >= 14:
-            out.append((rgba, False, None, (x0 + px0, y0 + py0, x0 + px1, y0 + py1)))
-    out.sort(key=lambda item: ((item[3][1] if item[3] else 0) // 80, item[3][0] if item[3] else 0))
-    return out
+
+    ai_pieces: List[Tuple[np.ndarray, bool, Optional[str], Optional[Tuple[int, int, int, int]]]] = []
+    if is_ai_available():
+        prob = ai_tiled_prob(sub)
+        fg = ndimage.binary_fill_holes(prob >= 0.43)
+        min_c = max(min_area, int(sh * sw * 0.0028))
+        fg = clean_small_specks(fg, min_area=min_c)
+        fg = _split_oversized_blobs(fg, min_c)
+        lbl, n = ndimage.label(fg, structure=np.ones((3, 3)))
+        counts = np.bincount(lbl.ravel())
+        slices = ndimage.find_objects(lbl)
+        for i in range(1, n + 1):
+            area = int(counts[i])
+            if area < min_c or area > int(sh * sw * 0.65):
+                continue
+            sl = slices[i - 1]
+            if not sl:
+                continue
+            by0, by1, bx0, bx1 = sl[0].start, sl[0].stop, sl[1].start, sl[1].stop
+            py0, px0 = max(0, by0 - 4), max(0, bx0 - 4)
+            py1, px1 = min(sh, by1 + 4), min(sw, bx1 + 4)
+            comp = ndimage.binary_fill_holes(lbl[py0:py1, px0:px1] == i)
+            rgba = crop_rgba(np.dstack([sub[py0:py1, px0:px1], smooth_alpha(comp)]), pad=1)
+            if rgba.shape[0] >= 14 and rgba.shape[1] >= 14:
+                ai_pieces.append((rgba, False, None, (x0 + px0, y0 + py0, x0 + px1, y0 + py1)))
+        ai_pieces.sort(key=lambda item: ((item[3][1] if item[3] else 0) // 80, item[3][0] if item[3] else 0))
+
+    # Also check fast classic boxes ONLY to catch dense 15-30 sticker sheets where 320px AI merges neighbors
+    classic_pieces = _smart_general_split(rgb, min_area=min_area)
+    if len(classic_pieces) >= 2 and len(classic_pieces) > max(len(ai_pieces) * 1.45, len(ai_pieces) + 2):
+        return classic_pieces
+    if len(ai_pieces) >= 2:
+        return ai_pieces
+    if len(classic_pieces) >= 2:
+        return classic_pieces
+    return ai_pieces
 
 
 def extract_manual_box(
