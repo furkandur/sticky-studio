@@ -370,6 +370,9 @@ def _extract_components(
         rgba = crop_rgba(np.dstack([rgb[py0:py1, px0:px1], a_crop]), pad=1)
         if rgba.shape[0] < 14 or rgba.shape[1] < 14:
             continue
+        # Reject empty/hollow transparent artifacts (e.g. faint border specks on PNG sheets)
+        if not _is_valid_sticker_box(rgba[:, :, :3], rgba[:, :, 3] > 24, h, w):
+            continue
         pieces.append((rgba, keep_alpha, force_rule, (px0, py0, px1, py1)))
     return pieces
 
@@ -665,8 +668,121 @@ def probe_single_rule(rgb: np.ndarray, name: str = "", bg_tolerance: float = 20.
     return classify_shape(dummy)
 
 
+def _is_valid_sticker_box(rgb_crop: np.ndarray, mask_crop: np.ndarray, sheet_h: int, sheet_w: int) -> bool:
+    """Reject hollow frames, 2px hairline borders, empty transparent boxes, and blurry photo background blobs."""
+    bh, bw = mask_crop.shape[:2]
+    if bh < 14 or bw < 14:
+        return False
+    area = int(mask_crop.sum())
+    if area < 120:
+        return False
+    # Reject thin hairline border lines / dividers (e.g. 2px vertical bar or thin empty frame)
+    aspect = max(bh, bw) / max(1.0, float(min(bh, bw)))
+    if aspect > 9.0 and min(bh, bw) < max(20, int(min(sheet_h, sheet_w) * 0.035)):
+        return False
+    fill = area / max(1.0, float(bh * bw))
+    if fill < 0.14:
+        return False
+    # Check visual content inside the mask: real stickers have crisp edges and real color variation
+    rgb_f = rgb_crop.astype(np.float32)
+    masked_px = rgb_f[mask_crop]
+    if masked_px.size == 0:
+        return False
+    color_std = float(masked_px.std())
+    if color_std < 15.0:
+        return False
+    # Reject soft/blurry cloud or out-of-focus foliage/photo background chunks (low internal edge density)
+    grad = _rgb_grad_mag(rgb_f)
+    # Exclude 2px outer silhouette rim so only INTERNAL sticker detail counts!
+    inner = ndimage.binary_erosion(mask_crop, iterations=2)
+    sample_mask = inner if int(inner.sum()) >= 40 else mask_crop
+    edge_density = float((grad[sample_mask] >= 18.0).mean())
+    if edge_density < 0.045 and color_std < 32.0:
+        return False
+    return True
+
+
+def _extract_single_white_diecut(rgb: np.ndarray) -> Optional[Tuple[np.ndarray, Tuple[int, int, int, int]]]:
+    """Detect a single crisp white-bordered die-cut sticker on a textured/photo/cloud background (e.g. clouds, tomatoes)."""
+    h, w, _ = rgb.shape
+    max_side = max(h, w)
+    work_max = 720
+    if max_side > work_max:
+        scale = work_max / max_side
+        wrgb = np.array(Image.fromarray(rgb, "RGB").resize((max(64, int(w * scale)), max(64, int(h * scale))), Image.Resampling.BILINEAR))
+    else:
+        scale = 1.0
+        wrgb = rgb
+
+    wh, ww = wrgb.shape[:2]
+    rgb_f = wrgb.astype(np.float32)
+    lum = rgb_f.mean(axis=2)
+    sat = rgb_f.max(axis=2) - rgb_f.min(axis=2)
+    # Border must NOT already be pure white (that's a normal white-bg single, not a die-cut on textured bg)
+    b_col = border_median_color(wrgb)
+    if float(b_col.mean()) > 238 and float(b_col.max() - b_col.min()) < 16:
+        return None
+
+    is_white = (lum >= 224) & (sat <= 26)
+    wf = float(is_white.mean())
+    if wf < 0.012 or wf > 0.45:
+        return None
+
+    # Find connected components of white die-cut ring NOT touching the outer image border
+    w_closed = ndimage.binary_closing(is_white, structure=np.ones((3, 3)))
+    filled_rings = ndimage.binary_fill_holes(w_closed)
+    # Only keep filled shapes that actually enclose non-white interior artwork!
+    border_m = np.zeros((wh, ww), dtype=bool)
+    border_m[0, :] = border_m[-1, :] = border_m[:, 0] = border_m[:, -1] = True
+    lbl, n = ndimage.label(filled_rings, structure=np.ones((3, 3)))
+    if n == 0:
+        return None
+    border_lbls = set(np.unique(lbl[border_m]).tolist())
+    counts = np.bincount(lbl.ravel())
+    slices = ndimage.find_objects(lbl)
+    valid_candidates = []
+    for i in range(1, n + 1):
+        if i in border_lbls:
+            continue
+        area = int(counts[i])
+        frac = area / float(wh * ww)
+        if frac < 0.015 or frac > 0.80:
+            continue
+        sl = slices[i - 1]
+        if not sl:
+            continue
+        comp = lbl[sl] == i
+        interior = comp & (~w_closed[sl])
+        int_frac = float(interior.sum()) / max(1.0, float(area))
+        if int_frac < 0.22:
+            continue
+        sub_rgb = wrgb[sl]
+        if not _is_valid_sticker_box(sub_rgb, comp, wh, ww):
+            continue
+        rim = comp & (~ndimage.binary_erosion(comp, iterations=3))
+        if float(w_closed[sl][rim].mean()) < 0.58:
+            continue
+        valid_candidates.append((sl[0].start, sl[1].start, sl[0].stop, sl[1].stop, comp, frac))
+
+    # Trigger ONLY when there is genuinely ONE crisp white-bordered die-cut sticker (not a multi-sticker sheet!)
+    if len(valid_candidates) != 1 or valid_candidates[0][5] < 0.04:
+        return None
+
+    by0, bx0, by1, bx1, comp_w, _ = valid_candidates[0]
+    inv = 1.0 / scale
+    fy0 = max(0, int(np.floor(by0 * inv)) - 2)
+    fx0 = max(0, int(np.floor(bx0 * inv)) - 2)
+    fy1 = min(h, int(np.ceil(by1 * inv)) + 2)
+    fx1 = min(w, int(np.ceil(bx1 * inv)) + 2)
+    fh, fw = fy1 - fy0, fx1 - fx0
+    a_small = smooth_alpha(comp_w)
+    a_full = np.array(Image.fromarray(a_small, "L").resize((fw, fh), Image.Resampling.BILINEAR)) if a_small.shape != (fh, fw) else a_small
+    rgba = crop_rgba(np.dstack([rgb[fy0:fy1, fx0:fx1], a_full]), pad=2)
+    return rgba, (fx0, fy0, fx1, fy1)
+
+
 def _detect_inner_frame_crop(rgb: np.ndarray) -> Tuple[int, int, int, int]:
-    """Trim crisp outer decorative frame (solid color or hairline box) enclosing a sticker sheet."""
+    """Trim crisp outer decorative frame (solid color, polka border + hairline box) enclosing a sticker sheet."""
     h, w, _ = rgb.shape
     rgb_f = rgb.astype(np.float32)
     y0, y1, x0, x1 = 0, h, 0, w
@@ -691,15 +807,32 @@ def _detect_inner_frame_crop(rgb: np.ndarray) -> Tuple[int, int, int, int]:
         while x1 > w - max_mx and float(is_edge_col[:, x1 - 1].mean()) > 0.82:
             x1 -= 1
 
-    # 2) Crisp rectangular hairline box inside outer 12% (black OR medium-gray line, e.g. pink polka border + box)
+    # 2) Crisp rectangular hairline box inside outer 12% (black or medium-gray line with bright interior next to it!)
     sub = rgb[y0:y1, x0:x1]
     sh, sw, _ = sub.shape
     lum_sub = sub.astype(np.float32).mean(axis=2)
-    dark = lum_sub < 175
-    top_lines = [y for y in range(2, int(sh * 0.12)) if float(dark[y, int(sw * 0.15):int(sw * 0.85)].mean()) > 0.72]
-    bot_lines = [y for y in range(sh - int(sh * 0.12), sh - 2) if float(dark[y, int(sw * 0.15):int(sw * 0.85)].mean()) > 0.72]
-    left_lines = [x for x in range(2, int(sw * 0.12)) if float(dark[int(sh * 0.15):int(sh * 0.85), x].mean()) > 0.72]
-    right_lines = [x for x in range(sw - int(sw * 0.12), sw - 2) if float(dark[int(sh * 0.15):int(sh * 0.85), x].mean()) > 0.72]
+    dark = lum_sub < 185
+    # Verify line is a true thin border (next to a lighter row/col) so dense dark stickers near edges are NEVER clipped!
+    top_lines = [
+        y for y in range(2, int(sh * 0.12))
+        if float(dark[y, int(sw * 0.15):int(sw * 0.85)].mean()) > 0.78
+        and float(lum_sub[min(sh - 1, y + 4), int(sw * 0.15):int(sw * 0.85)].mean()) > 210
+    ]
+    bot_lines = [
+        y for y in range(sh - int(sh * 0.12), sh - 2)
+        if float(dark[y, int(sw * 0.15):int(sw * 0.85)].mean()) > 0.78
+        and float(lum_sub[max(0, y - 4), int(sw * 0.15):int(sw * 0.85)].mean()) > 210
+    ]
+    left_lines = [
+        x for x in range(2, int(sw * 0.12))
+        if float(dark[int(sh * 0.15):int(sh * 0.85), x].mean()) > 0.78
+        and float(lum_sub[int(sh * 0.15):int(sh * 0.85), min(sw - 1, x + 4)].mean()) > 210
+    ]
+    right_lines = [
+        x for x in range(sw - int(sw * 0.12), sw - 2)
+        if float(dark[int(sh * 0.15):int(sh * 0.85), x].mean()) > 0.78
+        and float(lum_sub[int(sh * 0.15):int(sh * 0.85), max(0, x - 4)].mean()) > 210
+    ]
     if top_lines and bot_lines and (left_lines or right_lines):
         ny0 = max(top_lines) + 4
         ny1 = min(bot_lines) - 4
@@ -753,33 +886,32 @@ def _general_split_patterned_bg_boxes(rgb: np.ndarray, min_area: int) -> List[Tu
     ], axis=0)
 
     for idx in order:
-        if len(bg_palette) >= 3:
+        if len(bg_palette) >= 4:
             break
         frac = float(cnts[idx]) / (h * w)
-        if frac < 0.032:
+        if frac < 0.025:
             break
         c_val = int(vals[idx])
         col = np.array([(c_val >> 8) * 16 + 8, ((c_val >> 4) & 15) * 16 + 8, (c_val & 15) * 16 + 8], dtype=np.float32)
-        # Skip if very close to a color already in palette
-        if any(float(np.linalg.norm(col - existing)) < 18.0 for existing in bg_palette):
+        if any(float(np.linalg.norm(col - existing)) < 16.0 for existing in bg_palette):
             continue
         # Must appear in >= 3 of 4 quadrants
-        cand = np.linalg.norm(rgb_f - col[None, None, :], axis=2) < 22.0
+        cand = np.linalg.norm(rgb_f - col[None, None, :], axis=2) < 25.0
         q_hits = sum(
-            float(cand[r0:r1, c0:c1].mean()) > 0.025
+            float(cand[r0:r1, c0:c1].mean()) > 0.022
             for r0, r1 in ((0, h // 2), (h // 2, h))
             for c0, c1 in ((0, w // 2), (w // 2, w))
         )
         if q_hits < 3:
             continue
-        # Must also appear near the outer border (so we never treat a recurring sticker color as bg!)
-        border_hit = float((np.linalg.norm(border_strip - col[None, :], axis=1) < 26.0).mean())
-        if border_hit < 0.025:
+        # Must appear near the outer border (so we never treat a recurring sticker color as bg!)
+        border_hit = float((np.linalg.norm(border_strip - col[None, :], axis=1) < 28.0).mean())
+        if border_hit < 0.03:
             continue
         bg_palette.append(col)
         bg_mask |= cand
 
-    if len(bg_palette) < 2 or float(bg_mask.mean()) < 0.16:
+    if len(bg_palette) < 2 or float(bg_mask.mean()) < 0.18:
         return []
 
     # Only keep large background components (or border-connected bg) so matching colors inside stickers survive!
@@ -841,19 +973,30 @@ def _general_split_patterned_bg_boxes(rgb: np.ndarray, min_area: int) -> List[Tu
             continue
         y0, y1, x0, x1 = sl[0].start, sl[0].stop, sl[1].start, sl[1].stop
         bw, bh = x1 - x0, y1 - y0
-        if min(bw, bh) < max(12, int(min(h, w) * 0.025)):
+        if min(bw, bh) < max(14, int(min(h, w) * 0.025)):
             continue
-        if float(rgb_f[y0:y1, x0:x1].std()) < 13.0:
+        comp_sub = lbl_clean[y0:y1, x0:x1] == i
+        if not _is_valid_sticker_box(rgb[y0:y1, x0:x1], comp_sub, h, w):
             continue
         boxes.append((y0, x0, y1, x1, i))
     boxes.sort(key=lambda b: (b[0] // 60, b[1]))
 
     out = []
+    fills = []
+    edge_touches = 0
     for y0, x0, y1, x1, i in boxes:
         py0, px0 = max(0, y0 - 2), max(0, x0 - 2)
         py1, px1 = min(h, y1 + 2), min(w, x1 + 2)
         comp = ndimage.binary_fill_holes(lbl_clean[py0:py1, px0:px1] == i)
+        fills.append(float(comp.mean()))
+        if y0 <= 2 or x0 <= 2 or y1 >= h - 2 or x1 >= w - 2:
+            edge_touches += 1
         out.append((py0, px0, py1, px1, comp))
+    # Full-bleed poster/illustration guard (e.g. unicorn artwork shredded into ragged border ribbons!)
+    if len(out) >= 2:
+        med_fill = float(np.median(fills))
+        if med_fill < 0.40 or (edge_touches / len(out) > 0.65 and med_fill < 0.55):
+            return []
     return out
 
 
@@ -911,13 +1054,18 @@ def _smart_general_split(rgb: np.ndarray, min_area: int) -> List[Tuple[np.ndarra
     r_ring = _general_split_white_rings_boxes(sub, min_area=work_min_area)
     r_pat = _general_split_patterned_bg_boxes(sub, min_area=work_min_area)
     sh, sw = sub.shape[:2]
-    candidates = [
-        (_score_box_candidate(r_ring, sh, sw) * 1.05, r_ring),
-        (_score_box_candidate(r_pat, sh, sw) * 1.02, r_pat),
-        (_score_box_candidate(r_dom, sh, sw), r_dom),
-    ]
-    candidates.sort(key=lambda t: t[0], reverse=True)
-    chosen = candidates[0][1] if candidates[0][0] > 0 else []
+    b_lum = float(border_median_color(sub).mean())
+    # Crisp white die-cut borders on a colored/dark/photo bg are unambiguous physical sticker boundaries!
+    if len(r_ring) >= 2 and b_lum < 236.0 and len(r_dom) <= len(r_ring):
+        chosen = r_ring
+    else:
+        candidates = [
+            (_score_box_candidate(r_ring, sh, sw) * 1.08, r_ring),
+            (_score_box_candidate(r_dom, sh, sw) * 1.04, r_dom),
+            (_score_box_candidate(r_pat, sh, sw), r_pat),
+        ]
+        candidates.sort(key=lambda t: t[0], reverse=True)
+        chosen = candidates[0][1] if candidates[0][0] > 0 else []
     if len(chosen) < 2:
         return []
 
@@ -1032,7 +1180,8 @@ def _general_split_white_rings_boxes(rgb: np.ndarray, min_area: int) -> List[Tup
         if not sl:
             continue
         y0, y1, x0, x1 = sl[0].start, sl[0].stop, sl[1].start, sl[1].stop
-        if float(rgb_f[y0:y1, x0:x1].std()) < 14.0:
+        comp_sub = flbl_clean[y0:y1, x0:x1] == i
+        if not _is_valid_sticker_box(rgb[y0:y1, x0:x1], comp_sub, h, w):
             continue
         boxes.append((y0, x0, y1, x1, i))
     boxes.sort(key=lambda b: (b[0] // 60, b[1]))
@@ -1142,19 +1291,30 @@ def _general_split_dominant_bg_boxes(rgb: np.ndarray, min_area: int) -> List[Tup
             continue
         y0, y1, x0, x1 = sl[0].start, sl[0].stop, sl[1].start, sl[1].stop
         bw, bh = x1 - x0, y1 - y0
-        if min(bw, bh) < max(12, int(min(h, w) * 0.025)):
+        if min(bw, bh) < max(14, int(min(h, w) * 0.025)):
             continue
-        if float(rgb_f[y0:y1, x0:x1].std()) < 13.0:
+        comp_sub = lbl_clean[y0:y1, x0:x1] == i
+        if not _is_valid_sticker_box(rgb[y0:y1, x0:x1], comp_sub, h, w):
             continue
         boxes.append((y0, x0, y1, x1, i))
     boxes.sort(key=lambda b: (b[0] // 60, b[1]))
 
     out = []
+    fills = []
+    edge_touches = 0
     for y0, x0, y1, x1, i in boxes:
         py0, px0 = max(0, y0 - 2), max(0, x0 - 2)
         py1, px1 = min(h, y1 + 2), min(w, x1 + 2)
         comp = ndimage.binary_fill_holes(lbl_clean[py0:py1, px0:px1] == i)
+        fills.append(float(comp.mean()))
+        if y0 <= 2 or x0 <= 2 or y1 >= h - 2 or x1 >= w - 2:
+            edge_touches += 1
         out.append((py0, px0, py1, px1, comp))
+    # Full-bleed poster/illustration guard (e.g. unicorn artwork shredded into ragged border ribbons!)
+    if len(out) >= 2:
+        med_fill = float(np.median(fills))
+        if med_fill < 0.40 or (edge_touches / len(out) > 0.65 and med_fill < 0.55):
+            return []
     return out
 
 
@@ -1320,12 +1480,28 @@ def detect_multi_sheet_info(path: Path, min_area: int = 1200) -> dict:
         else:
             return {"is_multi": False, "estimated_count": 1, "suspect": False}
 
+    # Single crisp white-bordered die-cut sticker on photo/cloud/textured bg (e.g. heart on clouds, tomato on tomatoes)
+    if _extract_single_white_diecut(rgb) is not None:
+        return {"is_multi": False, "estimated_count": 1, "suspect": False}
+
     x0, y0, x1, y1 = _detect_inner_frame_crop(rgb)
     sub = rgb[y0:y1, x0:x1]
     r_dom = _general_split_dominant_bg_boxes(sub, min_area=w_min_area)
     r_ring = _general_split_white_rings_boxes(sub, min_area=w_min_area)
     r_pat = _general_split_patterned_bg_boxes(sub, min_area=w_min_area)
-    best_n = max(len(r_dom), len(r_ring), len(r_pat))
+    sh, sw = sub.shape[:2]
+    b_lum = float(border_median_color(sub).mean())
+    if len(r_ring) >= 2 and b_lum < 236.0 and len(r_dom) <= len(r_ring):
+        best_boxes = r_ring
+    else:
+        scored = [
+            (_score_box_candidate(r_ring, sh, sw) * 1.08, r_ring),
+            (_score_box_candidate(r_dom, sh, sw) * 1.04, r_dom),
+            (_score_box_candidate(r_pat, sh, sw), r_pat),
+        ]
+        scored.sort(key=lambda t: t[0], reverse=True)
+        best_boxes = scored[0][1] if scored[0][0] > 0 else []
+    best_n = len(best_boxes)
     return {"is_multi": best_n >= 2, "estimated_count": max(1, best_n), "suspect": False}
 
 
@@ -1380,13 +1556,30 @@ def clean_piece_background(
                 return np.dstack([crop_rgb, crop_a])
         return np.dstack([rgb, np.full(rgb.shape[:2], 255, dtype=np.uint8)])
 
-    # User confirmed UNIQUE: AI-first local u2netp cutout when available!
-    if use_ai and is_ai_available():
+    # User confirmed UNIQUE:
+    # 1) Check crisp white-bordered die-cut sticker on photo/cloud/textured bg first (exact edge, zero bg residue!)
+    diecut = _extract_single_white_diecut(rgb)
+    if diecut is not None:
+        return diecut[0]
+
+    # 2) Check whether outer border is clean/uniform vs complex photo/textured background
+    rgb_f = rgb.astype(np.float32)
+    b_strip = np.concatenate([
+        rgb_f[:4, :, :].reshape(-1, 3), rgb_f[-4:, :, :].reshape(-1, 3),
+        rgb_f[:, :4, :].reshape(-1, 3), rgb_f[:, -4:, :].reshape(-1, 3),
+    ], axis=0)
+    border_std = float(b_strip.std())
+
+    # If border is textured/complex/photo (or uniform flood fails), use local u2netp AI!
+    if use_ai and is_ai_available() and border_std >= 16.0:
         try:
-            ai_thresh = float(np.clip(0.18 + (bg_tolerance / 80.0) * 0.48, 0.16, 0.72))
+            ai_thresh = float(np.clip(0.22 + (bg_tolerance / 80.0) * 0.45, 0.20, 0.72))
             ai_fg = ai_salient_mask(rgb, threshold=ai_thresh)
             frac = float(ai_fg.mean())
-            if 0.03 <= frac <= 0.96:
+            # If artwork fills almost the entire frame edge-to-edge (full-bleed poster), keep it intact!
+            if frac > 0.88:
+                return np.dstack([rgb, np.full(rgb.shape[:2], 255, dtype=np.uint8)])
+            if 0.04 <= frac <= 0.88:
                 min_body = max(80, int(rgb.shape[0] * rgb.shape[1] * 0.0005))
                 main_fg = clean_small_specks(ai_fg, min_area=min_body)
                 attach_r = max(6, min(16, int(min(rgb.shape[:2]) * 0.025)))
@@ -1411,9 +1604,19 @@ def clean_piece_background(
     )
     bg = flood_bg_mask(rgb, tol=tol, edge_protect=True)
     raw_fg = ~bg
+    # If border flood removed almost nothing (<2%) on a complex image, try AI before returning raw!
+    if float(bg.mean()) < 0.02 and use_ai and is_ai_available():
+        try:
+            ai_fg = ai_salient_mask(rgb, threshold=0.38)
+            frac = float(ai_fg.mean())
+            if 0.05 <= frac <= 0.85:
+                fg = ndimage.binary_fill_holes(clean_small_specks(ai_fg, min_area=max(80, int(rgb.shape[0] * rgb.shape[1] * 0.001))))
+                if np.any(fg):
+                    return crop_rgba(np.dstack([rgb, smooth_alpha(fg)]), pad=2)
+        except Exception:
+            pass
     min_body = max(120, int(rgb.shape[0] * rgb.shape[1] * 0.0005))
     main_fg = clean_small_specks(raw_fg, min_area=min_body)
-    # Rescue delicate thin legs, wings, antennae, or sparkles close to the main body
     attach_r = max(6, min(18, int(min(rgb.shape[:2]) * 0.025)))
     fg = _recover_nearby_details(main_fg, raw_fg, max_dist=attach_r, min_detail_area=8)
     if source_name != "030_859061697722437724.jpg":
@@ -1483,27 +1686,40 @@ def apply_brush_overlay(fg: np.ndarray, brush_overlay_b64: Optional[str]) -> np.
 
 
 def ai_split_sheet(rgb: np.ndarray, min_area: int = 1200) -> List[Tuple[np.ndarray, bool, Optional[str], Optional[Tuple[int, int, int, int]]]]:
-    """AI-first multi-sticker sheet splitter powered by tiled u2netp ONNX + smart fallback for ultra-dense sheets.
+    """Hybrid AI + Structural multi-sticker sheet splitter.
 
-    Runs 2x2 tiled u2netp salient segmentation (excels on patterned/polka-dot/textured sheets).
-    On ultra-dense 20+ sticker grids where tiled AI merges tight neighbors, uses smart boxes
-    and refines non-white-ring pieces cleanly.
+    1) Single white-bordered die-cut sticker on photo/cloud bg -> extract exact die-cut without shredding background.
+    2) Structural multi-sticker split (white-rings + patterned polka-dot bg + dominant bg, all validated for crispness
+       & zero hairline frames) -> preserves white characters/faces and avoids tile-seam slicing!
+    3) Single-pass (non-tiled) u2netp AI fallback when structural split finds <2 pieces on a hard patterned sheet.
     """
     h, w = rgb.shape[:2]
-    x0, y0, x1, y1 = _detect_inner_frame_crop(rgb)
-    sub = rgb[y0:y1, x0:x1]
-    sh, sw = sub.shape[:2]
 
-    ai_pieces: List[Tuple[np.ndarray, bool, Optional[str], Optional[Tuple[int, int, int, int]]]] = []
+    # 1) Never shred a single crisp white-bordered die-cut sticker on a photo/cloud background!
+    single_dc = _extract_single_white_diecut(rgb)
+    if single_dc is not None:
+        rgba_dc, box_dc = single_dc
+        return [(rgba_dc, False, None, box_dc)]
+
+    # 2) Structural multi-sticker split (white rings, multi-color polka-dot bg, dominant solid/white bg)
+    structural = _smart_general_split(rgb, min_area=min_area)
+    if len(structural) >= 2:
+        return structural
+
+    # 3) Single-pass (non-tiled!) u2netp AI fallback for tricky sheets structural split couldn't break apart
     if is_ai_available():
-        prob = ai_tiled_prob(sub)
-        fg = ndimage.binary_fill_holes(prob >= 0.43)
-        min_c = max(min_area, int(sh * sw * 0.0028))
+        x0, y0, x1, y1 = _detect_inner_frame_crop(rgb)
+        sub = rgb[y0:y1, x0:x1]
+        sh, sw = sub.shape[:2]
+        prob = ai_salient_prob(sub)
+        fg = ndimage.binary_fill_holes(prob >= 0.44)
+        min_c = max(min_area, int(sh * sw * 0.004))
         fg = clean_small_specks(fg, min_area=min_c)
         fg = _split_oversized_blobs(fg, min_c)
         lbl, n = ndimage.label(fg, structure=np.ones((3, 3)))
         counts = np.bincount(lbl.ravel())
         slices = ndimage.find_objects(lbl)
+        ai_pieces = []
         for i in range(1, n + 1):
             area = int(counts[i])
             if area < min_c or area > int(sh * sw * 0.65):
@@ -1512,6 +1728,9 @@ def ai_split_sheet(rgb: np.ndarray, min_area: int = 1200) -> List[Tuple[np.ndarr
             if not sl:
                 continue
             by0, by1, bx0, bx1 = sl[0].start, sl[0].stop, sl[1].start, sl[1].stop
+            comp_sub = lbl[by0:by1, bx0:bx1] == i
+            if not _is_valid_sticker_box(sub[by0:by1, bx0:bx1], comp_sub, sh, sw):
+                continue
             py0, px0 = max(0, by0 - 4), max(0, bx0 - 4)
             py1, px1 = min(sh, by1 + 4), min(sw, bx1 + 4)
             comp = ndimage.binary_fill_holes(lbl[py0:py1, px0:px1] == i)
@@ -1519,16 +1738,10 @@ def ai_split_sheet(rgb: np.ndarray, min_area: int = 1200) -> List[Tuple[np.ndarr
             if rgba.shape[0] >= 14 and rgba.shape[1] >= 14:
                 ai_pieces.append((rgba, False, None, (x0 + px0, y0 + py0, x0 + px1, y0 + py1)))
         ai_pieces.sort(key=lambda item: ((item[3][1] if item[3] else 0) // 80, item[3][0] if item[3] else 0))
+        if len(ai_pieces) >= 2:
+            return ai_pieces
 
-    # Also check fast classic boxes ONLY to catch dense 15-30 sticker sheets where 320px AI merges neighbors
-    classic_pieces = _smart_general_split(rgb, min_area=min_area)
-    if len(classic_pieces) >= 2 and len(classic_pieces) > max(len(ai_pieces) * 1.45, len(ai_pieces) + 2):
-        return classic_pieces
-    if len(ai_pieces) >= 2:
-        return ai_pieces
-    if len(classic_pieces) >= 2:
-        return classic_pieces
-    return ai_pieces
+    return []
 
 
 def extract_manual_box(

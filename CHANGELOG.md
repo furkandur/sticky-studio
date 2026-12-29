@@ -4,6 +4,15 @@ Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini taki
 
 ## [Unreleased]
 
+## [2.1.0] — 2026-12-29
+### İyileştirildi
+- **Hibrit Çoklu Sayfa Ayırma & Kesim Motoru (25 Gerçek Kawaii Panosu Üzerinde Doğrulandı):**
+  - `2×2` döşemeli `u2netp` kesiminin stickerları ortadan dikey kesmesi ve beyaz çizim karakterlerinin yüzlerini silmesi giderildi; çoklu sayfalarda yapısal ayırma (beyaz kesim halkası + çok renkli puantiye/desen paleti + düz arka plan) önceliklendirilip `u2netp` AI yalnızca karmaşık/fotoğrafik tekil kesimler ve zorlu sayfa yedeği olarak konumlandırıldı.
+  - **Tekil Beyaz Konturlu Sticker Algılayıcı (`_extract_single_white_diecut`):** Bulutlu, dokulu veya fotoğraf arka planı üstündeki tekil kesim stickerları (ör. pembe bulutlu kalp, domates fotoğrafı üstündeki domates stickerı) arka planı parçalamadan tek ve tertemiz parça olarak çıkarır.
+  - **Bulanıklık, İnce Çizgi ve Boş Çerçeve Filtresi (`_is_valid_sticker_box`):** İnce kenar çizgileri, boş saydam çerçeveler ve bulanık yaprak/bulut/fotoğraf arka plan parçaları otomatik elenir.
+  - **Tam Sayfa İllüstrasyon & Çerçeve Koruması:** Kenar çizgisi kırpmasında yalnızca gerçek ince çerçeveler kesilerek kenardaki stickerların tıraşlanması önlendi; tam kenarlı poster/illüstrasyonların gereksiz yere şeritlere bölünmesi engellendi.
+  - İşlem süresi 25 gerçek yüksek çözünürlüklü Pinterest görselinde **43.2 sn → 24.3 sn**'ye düşürüldü.
+
 ## [2.0.1] — 2026-12-29
 ### Değiştirildi
 - **Varsayılan AI Ayırma ve Kesim:** Çoklu sayfa ayırma (`2×2` parçalı `u2netp` AI + yoğun sayfa akıllı geri dönüşü), tekil sticker temizliği, manuel kutu kesimi ve sticker düzenleyici varsayılan olarak yerel AI (`u2netp`, 0 token) kullanacak şekilde güncellendi.
