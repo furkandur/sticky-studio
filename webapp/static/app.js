@@ -71,13 +71,26 @@ function gotoStep(n) {
 }
 
 async function apiJson(url, opts = {}) {
-  const res = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
-    ...opts,
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-  return data;
+  const { timeoutMs = 90000, ...fetchOpts } = opts;
+  const ctrl = new AbortController();
+  const timer = timeoutMs > 0 ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    const res = await fetch(url, {
+      headers: { "Content-Type": "application/json", ...(fetchOpts.headers || {}) },
+      ...fetchOpts,
+      signal: ctrl.signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      throw new Error("Sunucu yanıt süresi aşıldı. Lütfen tekrar deneyin.");
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /* ── Theme Toggle (Auto System + Single-Icon Manual Toggle) ──────── */
@@ -268,36 +281,67 @@ async function uploadFiles(fileList) {
 
 async function runProcessAll() {
   if (!state.sources.length) return;
-  showBusy("Stickerlar ayıklanıyor ve arka planları temizleniyor…");
+  const totalSources = state.sources.length;
+  showBusy(`Stickerlar hazırlanıyor… (0 / ${totalSources} görsel)`);
   try {
     const modes = {};
     state.sources.forEach((s) => { modes[s.name] = getSourceMode(s); });
-    const data = await apiJson("/api/process", {
+    const minArea = parseInt($("opt-min-area").value, 10) || 1200;
+    const bgTol = parseFloat($("opt-bg-tol").value) || 20;
+    const preserveAlpha = $("opt-preserve-alpha").checked;
+
+    await apiJson("/api/process-init", {
       method: "POST",
-      body: JSON.stringify({
-        session_id: state.sessionId,
-        source_modes: modes,
-        min_area: parseInt($("opt-min-area").value, 10) || 1200,
-        bg_tolerance: parseFloat($("opt-bg-tol").value) || 20,
-        preserve_alpha: $("opt-preserve-alpha").checked,
-        remove_bg: true,
-      }),
+      timeoutMs: 30000,
+      body: JSON.stringify({ session_id: state.sessionId }),
     });
-    state.stickers = data.stickers || [];
+
+    const allStickers = [];
+    const suspectSources = [];
+    const names = state.sources.map((s) => s.name);
+    const BATCH_SIZE = 2;
+    let done = 0;
+
+    for (let i = 0; i < names.length; i += BATCH_SIZE) {
+      const batch = names.slice(i, i + BATCH_SIZE);
+      showBusy(`Stickerlar hazırlanıyor… (${done} / ${totalSources} görsel · ${allStickers.length} sticker)`);
+      const res = await apiJson("/api/process-batch", {
+        method: "POST",
+        timeoutMs: 65000,
+        body: JSON.stringify({
+          session_id: state.sessionId,
+          sources: batch,
+          source_modes: modes,
+          min_area: minArea,
+          bg_tolerance: bgTol,
+          preserve_alpha: preserveAlpha,
+          remove_bg: true,
+        }),
+      });
+      if (Array.isArray(res.added)) allStickers.push(...res.added);
+      if (Array.isArray(res.suspect_sources)) suspectSources.push(...res.suspect_sources);
+      done += batch.length;
+      showBusy(`Stickerlar hazırlanıyor… (${done} / ${totalSources} görsel · ${allStickers.length} sticker)`);
+    }
+
+    state.stickers = allStickers;
     state.pages = [];
     renderStudio();
     renderPages();
     const sbox = $("suspect-box");
-    if (data.suspect_sources && data.suspect_sources.length) {
-      const names = data.suspect_sources.map((x) => escapeHtml(x.source)).join(", ");
-      sbox.innerHTML = `<strong>Kontrol önerilen (${data.suspect_sources.length}):</strong> ${names} — "Sayfaya Göre" görünümünden AI Ayır veya Kutuyla Kes kullanabilirsiniz.`;
+    if (suspectSources.length) {
+      const sNames = suspectSources.map((x) => escapeHtml(x.source)).join(", ");
+      sbox.innerHTML = `<strong>Kontrol önerilen (${suspectSources.length}):</strong> ${sNames} — "Sayfaya Göre" görünümünden AI Ayır veya Kutuyla Kes kullanabilirsiniz.`;
       sbox.classList.remove("hidden");
     } else {
       sbox.classList.add("hidden");
     }
+    const uniqueCount = allStickers.filter((s) => s.rule === "unique").length;
+    const rectCount = allStickers.filter((s) => s.rule === "rect").length;
+    const sheetCount = allStickers.filter((s) => s.rule === "sheet").length;
     gotoStep(2);
     showStatus(
-      `${data.source_count} görselden ${state.stickers.length} hazır sticker oluşturuldu (Unique: ${data.unique_count}, Dörtgen: ${data.rect_count}, Tam Sayfa: ${data.sheet_count}).`,
+      `${totalSources} görselden ${allStickers.length} hazır sticker oluşturuldu (Unique: ${uniqueCount}, Dörtgen: ${rectCount}, Tam Sayfa: ${sheetCount}).`,
       "success"
     );
   } catch (err) {

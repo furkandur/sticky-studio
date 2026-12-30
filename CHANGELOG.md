@@ -4,6 +4,15 @@ Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini taki
 
 ## [Unreleased]
 
+## [2.3.1] — 2026-12-31
+### Düzeltildi
+- **Railway (1 GB RAM / 0.5 vCPU) Kilitlenme ve Sonsuz Yükleme Ekranı Giderildi:**
+  - Eski `/api/process` ucu 8 paralel iş parçacığıyla tüm yüksek çözünürlüklü NumPy dizilerini bellekte tuttuğu için bulut konteynerinde 1 GB RAM sınırını doldurup yanıt veremez hâle geliyordu.
+  - Yeni **akışkan parçalı işleme** (`POST /api/process-init` + `POST /api/process-batch`) ile görseller 2'şerli partiler hâlinde işlenip her kaynak anında diske yazılıyor ve `gc.collect()` ile bellek boşaltılıyor (25 gerçek yüksek çözünürlüklü panoda sabit **~109 MB** aktif RAM, **~409 MB** tepe RAM).
+  - Arayüzde yükleme ekranına canlı ilerleme sayacı (`Stickerlar hazırlanıyor… (6 / 37 görsel · 48 sticker)`) ve tüm API isteklerine `AbortController` zaman aşımı koruması eklendi.
+  - `u2netp` ONNX çıkarımı tek kilit (`_AI_INFER_LOCK`) ve arena-kapalı modla sınırlandı; `Dockerfile` ortam değişkenlerine (`OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, `MALLOC_ARENA_MAX=2`, `STICKY_MAX_WORKERS=2`, `STICKY_MAX_SOURCE_SIDE=2200`) bulut konteyner korumaları eklendi.
+  - Ön analiz (`detect_multi_sheet_info`) aşaması `im.draft` + `thumbnail(640)` kullanarak yüksek çözünürlüklü görsellerde RAM sıçramasını ~3× azalttı.
+
 ## [2.3.0] — 2026-12-31
 ### Eklendi
 - **Sticker Bazında Özel Boyut İstisnaları (`cm`):**

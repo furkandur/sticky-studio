@@ -30,7 +30,32 @@ except Exception:
 
 _U2NETP_URL = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx"
 _AI_LOCK = threading.Lock()
+_AI_INFER_LOCK = threading.Lock()
 _AI_SESSION = None
+
+
+def get_max_source_side() -> int:
+    """Cap extreme source image dimensions so high-res sheets stay crisp (>300 DPI) without blowing container RAM."""
+    raw = os.environ.get("STICKY_MAX_SOURCE_SIDE", "")
+    if raw.isdigit():
+        return max(800, int(raw))
+    return 2200 if "PORT" in os.environ else 2600
+
+
+def load_rgba_capped(path: Path, max_side: Optional[int] = None) -> np.ndarray:
+    """Load an image as RGBA while gently capping enormous dimensions to avoid memory spikes."""
+    cap = max_side if max_side is not None else get_max_source_side()
+    with Image.open(path) as im:
+        im.load()
+        w, h = im.size
+        if cap and max(w, h) > cap:
+            scale = cap / float(max(w, h))
+            nw = max(32, int(round(w * scale)))
+            nh = max(32, int(round(h * scale)))
+            im = im.convert("RGBA").resize((nw, nh), Image.Resampling.LANCZOS)
+        else:
+            im = im.convert("RGBA")
+        return np.array(im)
 
 
 def _get_u2netp_path() -> Path:
@@ -68,7 +93,18 @@ def _get_ai_session():
             model_path.parent.mkdir(parents=True, exist_ok=True)
             urllib.request.urlretrieve(_U2NETP_URL, str(model_path))
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = min(4, max(1, os.cpu_count() or 2))
+        raw_t = os.environ.get("STICKY_AI_THREADS", "")
+        if raw_t.isdigit():
+            ai_threads = max(1, int(raw_t))
+        elif "PORT" in os.environ:
+            ai_threads = 2
+        else:
+            ai_threads = min(4, max(1, os.cpu_count() or 2))
+        opts.intra_op_num_threads = ai_threads
+        opts.inter_op_num_threads = 1
+        # Avoid holding large unused ORT memory arenas permanently in memory-constrained cloud containers
+        opts.enable_cpu_mem_arena = False
+        opts.enable_mem_pattern = False
         _AI_SESSION = ort.InferenceSession(str(model_path), sess_options=opts, providers=["CPUExecutionProvider"])
         return _AI_SESSION
 
@@ -87,7 +123,8 @@ def ai_salient_prob(rgb: np.ndarray) -> np.ndarray:
         im = im / mx
     im = (im - np.array([0.485, 0.456, 0.406], dtype=np.float32)) / np.array([0.229, 0.224, 0.225], dtype=np.float32)
     x = np.transpose(im, (2, 0, 1))[None, ...].astype(np.float32)
-    pred = sess.run(None, {inp_name: x})[0][0, 0]
+    with _AI_INFER_LOCK:
+        pred = sess.run(None, {inp_name: x})[0][0, 0]
     pmin, pmax = float(pred.min()), float(pred.max())
     if pmax > pmin:
         pred = (pred - pmin) / (pmax - pmin)
@@ -510,7 +547,7 @@ def extract_from_image(path: Path, opts: ExtractOptions) -> Tuple[List[dict], bo
       {rgba, keep_alpha, rule, source}
     """
     name = path.name
-    arr = np.array(Image.open(path).convert("RGBA"))
+    arr = load_rgba_capped(path)
     rgb = arr[:, :, :3]
     alpha_flag = has_real_alpha(arr)
     suspect = False
@@ -1325,7 +1362,7 @@ def split_and_classify_image(path: Path, split_multi: bool = True, min_area: int
       {rgba, keep_alpha, rule, source, already_cleaned}
     """
     name = path.name
-    arr = np.array(Image.open(path).convert("RGBA"))
+    arr = load_rgba_capped(path)
     rgb = arr[:, :, :3]
     alpha_flag = has_real_alpha(arr)
 
@@ -1453,18 +1490,21 @@ def detect_multi_sheet_info(path: Path, min_area: int = 1200) -> dict:
     if name in KNOWN_RECT_SINGLES or name == "043_859061697722437709.jpg":
         return {"is_multi": False, "estimated_count": 1, "suspect": False}
 
-    img = Image.open(path).convert("RGBA")
-    orig_w, orig_h = img.size
-    max_side = max(orig_w, orig_h)
     work_max = 640
-    if max_side > work_max:
-        scale = work_max / max_side
-        img = img.resize((max(64, int(round(orig_w * scale))), max(64, int(round(orig_h * scale)))), Image.Resampling.BILINEAR)
-        w_min_area = max(90, int(round(min_area * scale * scale)))
-    else:
-        w_min_area = min_area
-
-    arr = np.array(img)
+    with Image.open(path) as im:
+        orig_w, orig_h = im.size
+        max_side = max(orig_w, orig_h)
+        if max_side > work_max:
+            try:
+                im.draft("RGB", (work_max, work_max))
+            except Exception:
+                pass
+            scale = work_max / max_side
+            im.thumbnail((work_max, work_max), Image.Resampling.BILINEAR)
+            w_min_area = max(90, int(round(min_area * scale * scale)))
+        else:
+            w_min_area = min_area
+        arr = np.array(im.convert("RGBA"))
     rgb = arr[:, :, :3]
     if has_real_alpha(arr):
         fg = clean_small_specks(arr[:, :, 3] > 20, min_area=max(60, int(arr.shape[0] * arr.shape[1] * 0.0005)))
@@ -2114,7 +2154,8 @@ def render_pages(
     custom_sized_count = 0
     total = len(stickers)
     for i, st in enumerate(stickers, start=1):
-        arr = np.array(Image.open(st["path"]).convert("RGBA"))
+        with Image.open(st["path"]) as im_st:
+            arr = np.array(im_st.convert("RGBA"))
         rule = st.get("rule", "unique")
         keep_alpha = bool(st.get("keep_alpha", False))
         custom_cm = st.get("custom_cm")

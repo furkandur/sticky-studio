@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import gc
 import io
 import json
 import mimetypes
@@ -48,12 +49,155 @@ from sticker_engine import (  # noqa: E402
     extract_from_image,
     extract_manual_box,
     is_ai_available,
+    load_rgba_capped,
     render_pages,
     split_and_classify_image,
     tune_piece_background,
 )
 
 _LAST_CLEANUP_TS = 0.0
+
+
+def _get_worker_count(max_local: int = 4) -> int:
+    """Return a container-safe worker count (os.cpu_count() reports physical host cores in Docker/Railway!)."""
+    raw = os.environ.get("STICKY_MAX_WORKERS", "")
+    if raw.isdigit():
+        return max(1, int(raw))
+    if "PORT" in os.environ:
+        return 2
+    return min(max_local, max(2, os.cpu_count() or 2))
+
+
+def _save_piece_to_disk(sid: str, dirs: Dict[str, Path], idx: int, fname: str, item: dict) -> Tuple[dict, dict]:
+    """Write a single extracted sticker piece directly to disk and return lightweight JSON metadata only."""
+    split_p = dirs["split"] / fname
+    ext_p = dirs["extracted"] / fname
+    thumb_p = dirs["thumbs"] / fname
+    Image.fromarray(item["rgba"], "RGBA").save(split_p, "PNG", compress_level=1)
+    im_clean = Image.fromarray(item["cleaned"], "RGBA")
+    im_clean.save(ext_p, "PNG", compress_level=1)
+    h, w = item["cleaned"].shape[:2]
+    im_clean.thumbnail((220, 220), Image.Resampling.BILINEAR)
+    im_clean.save(thumb_p, "PNG", compress_level=1)
+    im_clean.close()
+    split_rec = {
+        "id": fname,
+        "idx": idx,
+        "source": item["source"],
+        "rule": item["rule"],
+        "keep_alpha": bool(item.get("keep_alpha", False)),
+        "already_cleaned": bool(item.get("already_cleaned", False)),
+        "src_box": item.get("src_box"),
+        "include": True,
+        "w": int(w),
+        "h": int(h),
+    }
+    clean_rec = {
+        "id": fname,
+        "idx": idx,
+        "source": item["source"],
+        "rule": item["rule"],
+        "keep_alpha": bool(item.get("keep_alpha", False)),
+        "has_src_box": bool(item.get("src_box")),
+        "tuned": False,
+        "tune": None,
+        "include": True,
+        "w": int(w),
+        "h": int(h),
+        "url": f"/api/session/{sid}/file/thumbs/{fname}",
+    }
+    return split_rec, clean_rec
+
+
+def _extract_source_pieces(
+    src: Path,
+    mode: str,
+    min_area: int,
+    bg_tolerance: float,
+    preserve_alpha: bool,
+    remove_bg: bool,
+) -> Tuple[List[dict], bool, str | None]:
+    """Extract & clean all sticker pieces from a single source file using memory-capped image loading."""
+    try:
+        if mode == "sheet":
+            arr = load_rgba_capped(src)
+            return ([{
+                "rgba": arr,
+                "cleaned": arr,
+                "keep_alpha": False,
+                "rule": "sheet",
+                "source": src.name,
+                "already_cleaned": False,
+                "src_box": None,
+            }], False, None)
+
+        if mode in ("ai", "split") and is_ai_available():
+            arr = load_rgba_capped(src)
+            # Already-transparent multi-component PNGs preserve their native alpha
+            if float((arr[:, :, 3] < 128).mean()) > 0.02:
+                del arr
+                pieces, suspect = split_and_classify_image(src, split_multi=True, min_area=min_area)
+                out_items = []
+                for item in pieces:
+                    item["cleaned"] = clean_piece_background(
+                        item["rgba"], rule=item["rule"],
+                        keep_alpha=bool(item.get("keep_alpha", False)),
+                        already_cleaned=bool(item.get("already_cleaned", False)),
+                        remove_bg=remove_bg, bg_tolerance=bg_tolerance,
+                        preserve_alpha=preserve_alpha, source_name=src.name,
+                        use_ai=True,
+                    )
+                    out_items.append(item)
+                return (out_items, suspect, None)
+
+            raw_ai = ai_split_sheet(arr[:, :, :3], min_area=min_area)
+            del arr
+            out_items = []
+            for rgba, ka, fr, sbox in raw_ai:
+                rule = classify_shape(rgba, force_rule=fr)
+                out_items.append({
+                    "rgba": rgba,
+                    "cleaned": rgba,
+                    "keep_alpha": ka,
+                    "rule": rule,
+                    "source": src.name,
+                    "already_cleaned": True,
+                    "src_box": list(sbox) if sbox else None,
+                })
+            if not out_items:
+                pieces, suspect = split_and_classify_image(src, split_multi=False, min_area=min_area)
+                for item in pieces:
+                    item["cleaned"] = clean_piece_background(
+                        item["rgba"], rule=item["rule"],
+                        keep_alpha=item["keep_alpha"], already_cleaned=item["already_cleaned"],
+                        remove_bg=remove_bg, bg_tolerance=bg_tolerance,
+                        preserve_alpha=preserve_alpha, source_name=src.name,
+                        use_ai=True,
+                    )
+                    out_items.append(item)
+                return (out_items, suspect, None)
+            return (out_items, False, None)
+
+        do_split = (mode != "single")
+        pieces, suspect = split_and_classify_image(src, split_multi=do_split, min_area=min_area)
+        out_items = []
+        for item in pieces:
+            cleaned = clean_piece_background(
+                item["rgba"],
+                rule=item["rule"],
+                keep_alpha=bool(item.get("keep_alpha", False)),
+                already_cleaned=bool(item.get("already_cleaned", False)),
+                remove_bg=remove_bg,
+                bg_tolerance=bg_tolerance,
+                preserve_alpha=preserve_alpha,
+                source_name=src.name,
+                use_ai=True,
+            )
+            item["cleaned"] = cleaned
+            out_items.append(item)
+        return (out_items, suspect, None)
+    except Exception as e:
+        return ([], False, str(e))
 
 
 def cleanup_old_sessions(max_age_hours: float = 24.0, empty_age_hours: float = 1.0) -> int:
@@ -478,13 +622,95 @@ class StickyHandler(BaseHTTPRequestHandler):
                     except Exception:
                         return None
 
-                max_workers = min(8, max(2, os.cpu_count() or 4))
+                max_workers = _get_worker_count(max_local=4)
                 with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
                     analyzed = [x for x in pool.map(analyze_one, src_files) if x]
+                gc.collect()
                 self._send_json(HTTPStatus.OK, {"sources": analyzed})
                 return
 
-            # Unified Step 1 -> Step 2: Split selected sheets & clean backgrounds in ONE fast parallel pass
+            # Chunked Step 1 -> Step 2 (Init): reset manifests/dirs for streaming batch processing
+            if path == "/api/process-init":
+                data = self._read_json()
+                sid = data.get("session_id", "")
+                dirs = get_session_dirs(sid)
+                for key in ("split", "split_thumbs", "extracted", "thumbs", "pages"):
+                    for old in dirs[key].iterdir():
+                        if old.is_file():
+                            old.unlink()
+                dirs["split_manifest"].write_text("[]", encoding="utf-8")
+                dirs["manifest"].write_text("[]", encoding="utf-8")
+                src_files = sorted(
+                    p.name for p in dirs["sources"].iterdir()
+                    if p.is_file() and p.suffix.lower() in IMAGE_EXTS
+                )
+                if not src_files:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Önce en az bir görsel ekleyin."})
+                    return
+                gc.collect()
+                self._send_json(HTTPStatus.OK, {
+                    "ok": True,
+                    "total_sources": len(src_files),
+                    "sources": src_files,
+                })
+                return
+
+            # Chunked Step 1 -> Step 2 (Batch): process 1-3 sources, write directly to disk, free RAM immediately
+            if path == "/api/process-batch":
+                data = self._read_json()
+                sid = data.get("session_id", "")
+                dirs = get_session_dirs(sid)
+                req_names = [str(n) for n in (data.get("sources") or []) if SAFE_NAME_RE.match(str(n))]
+                source_modes = data.get("source_modes") or {}
+                min_area = int(data.get("min_area", 1200))
+                bg_tolerance = float(data.get("bg_tolerance", 20.0))
+                preserve_alpha = bool(data.get("preserve_alpha", True))
+                remove_bg = bool(data.get("remove_bg", True))
+
+                split_meta = json.loads(dirs["split_manifest"].read_text(encoding="utf-8")) if dirs["split_manifest"].is_file() else []
+                clean_meta = json.loads(dirs["manifest"].read_text(encoding="utf-8")) if dirs["manifest"].is_file() else []
+                counter = max([int(m.get("idx", 0)) for m in split_meta] or [0])
+
+                added_clean = []
+                suspect_sources = []
+                default_m = "ai" if is_ai_available() else "split"
+
+                for name in req_names:
+                    src = dirs["sources"] / name
+                    if not src.is_file():
+                        continue
+                    mode = str(source_modes.get(name, default_m))
+                    pieces, suspect, err = _extract_source_pieces(
+                        src, mode=mode, min_area=min_area, bg_tolerance=bg_tolerance,
+                        preserve_alpha=preserve_alpha, remove_bg=remove_bg,
+                    )
+                    if err:
+                        suspect_sources.append({"source": name, "reason": err})
+                    else:
+                        if suspect:
+                            suspect_sources.append({"source": name, "reason": "kontrol önerilir"})
+                        for item in pieces:
+                            counter += 1
+                            fname = f"p{counter:04d}.png"
+                            s_rec, c_rec = _save_piece_to_disk(sid, dirs, counter, fname, item)
+                            split_meta.append(s_rec)
+                            clean_meta.append(c_rec)
+                            added_clean.append(c_rec)
+                    del pieces
+                    gc.collect()
+
+                dirs["split_manifest"].write_text(json.dumps(split_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+                dirs["manifest"].write_text(json.dumps(clean_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+                self._send_json(HTTPStatus.OK, {
+                    "added": added_clean,
+                    "processed_count": len(req_names),
+                    "total_stickers": len(clean_meta),
+                    "suspect_sources": suspect_sources,
+                })
+                return
+
+            # Unified Step 1 -> Step 2 (Single-request endpoint, streamed to disk per source so RAM stays flat!)
             if path == "/api/process":
                 data = self._read_json()
                 sid = data.get("session_id", "")
@@ -511,150 +737,32 @@ class StickyHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Önce en az bir görsel ekleyin."})
                     return
 
-                import numpy as np
-
-                def process_source(src: Path):
-                    default_m = "ai" if is_ai_available() else "split"
-                    mode = str(source_modes.get(src.name, default_m))
-                    try:
-                        if mode == "sheet":
-                            arr = np.array(Image.open(src).convert("RGBA"))
-                            return (src.name, [{
-                                "rgba": arr,
-                                "cleaned": arr,
-                                "keep_alpha": False,
-                                "rule": "sheet",
-                                "source": src.name,
-                                "already_cleaned": False,
-                                "src_box": None,
-                            }], False, None)
-                        if mode in ("ai", "split") and is_ai_available():
-                            arr = np.array(Image.open(src).convert("RGBA"))
-                            # Already-transparent multi-component PNGs preserve their native alpha
-                            if float((arr[:, :, 3] < 128).mean()) > 0.02:
-                                pieces, suspect = split_and_classify_image(src, split_multi=True, min_area=min_area)
-                                out_items = []
-                                for item in pieces:
-                                    item["cleaned"] = clean_piece_background(
-                                        item["rgba"], rule=item["rule"],
-                                        keep_alpha=bool(item.get("keep_alpha", False)),
-                                        already_cleaned=bool(item.get("already_cleaned", False)),
-                                        remove_bg=remove_bg, bg_tolerance=bg_tolerance,
-                                        preserve_alpha=preserve_alpha, source_name=src.name,
-                                        use_ai=True,
-                                    )
-                                    out_items.append(item)
-                                return (src.name, out_items, suspect, None)
-                            raw_ai = ai_split_sheet(arr[:, :, :3], min_area=min_area)
-                            out_items = []
-                            for rgba, ka, fr, sbox in raw_ai:
-                                rule = classify_shape(rgba, force_rule=fr)
-                                out_items.append({
-                                    "rgba": rgba,
-                                    "cleaned": rgba,
-                                    "keep_alpha": ka,
-                                    "rule": rule,
-                                    "source": src.name,
-                                    "already_cleaned": True,
-                                    "src_box": list(sbox) if sbox else None,
-                                })
-                            if not out_items:
-                                pieces, suspect = split_and_classify_image(src, split_multi=False, min_area=min_area)
-                                for item in pieces:
-                                    item["cleaned"] = clean_piece_background(
-                                        item["rgba"], rule=item["rule"],
-                                        keep_alpha=item["keep_alpha"], already_cleaned=item["already_cleaned"],
-                                        remove_bg=remove_bg, bg_tolerance=bg_tolerance,
-                                        preserve_alpha=preserve_alpha, source_name=src.name,
-                                        use_ai=True,
-                                    )
-                                    out_items.append(item)
-                                return (src.name, out_items, suspect, None)
-                            return (src.name, out_items, False, None)
-
-                        do_split = (mode != "single")
-                        pieces, suspect = split_and_classify_image(src, split_multi=do_split, min_area=min_area)
-                        out_items = []
-                        for item in pieces:
-                            cleaned = clean_piece_background(
-                                item["rgba"],
-                                rule=item["rule"],
-                                keep_alpha=bool(item.get("keep_alpha", False)),
-                                already_cleaned=bool(item.get("already_cleaned", False)),
-                                remove_bg=remove_bg,
-                                bg_tolerance=bg_tolerance,
-                                preserve_alpha=preserve_alpha,
-                                source_name=src.name,
-                                use_ai=True,
-                            )
-                            item["cleaned"] = cleaned
-                            out_items.append(item)
-                        return (src.name, out_items, suspect, None)
-                    except Exception as e:
-                        return (src.name, [], False, str(e))
-
-                max_workers = min(8, max(2, os.cpu_count() or 4))
-                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    proc_results = list(pool.map(process_source, src_files))
-
-                save_jobs = []
+                split_meta = []
+                clean_meta = []
                 suspect_sources = []
                 counter = 0
-                for src_name, pieces, suspect, err in proc_results:
+                default_m = "ai" if is_ai_available() else "split"
+
+                for src in src_files:
+                    mode = str(source_modes.get(src.name, default_m))
+                    pieces, suspect, err = _extract_source_pieces(
+                        src, mode=mode, min_area=min_area, bg_tolerance=bg_tolerance,
+                        preserve_alpha=preserve_alpha, remove_bg=remove_bg,
+                    )
                     if err:
-                        suspect_sources.append({"source": src_name, "reason": err})
-                        continue
-                    if suspect:
-                        suspect_sources.append({"source": src_name, "reason": "kontrol önerilir"})
-                    for item in pieces:
-                        counter += 1
-                        fname = f"p{counter:04d}.png"
-                        save_jobs.append((counter, fname, item))
+                        suspect_sources.append({"source": src.name, "reason": err})
+                    else:
+                        if suspect:
+                            suspect_sources.append({"source": src.name, "reason": "kontrol önerilir"})
+                        for item in pieces:
+                            counter += 1
+                            fname = f"p{counter:04d}.png"
+                            s_rec, c_rec = _save_piece_to_disk(sid, dirs, counter, fname, item)
+                            split_meta.append(s_rec)
+                            clean_meta.append(c_rec)
+                    del pieces
+                    gc.collect()
 
-                def save_unified(job):
-                    idx, fname, item = job
-                    split_p = dirs["split"] / fname
-                    ext_p = dirs["extracted"] / fname
-                    thumb_p = dirs["thumbs"] / fname
-                    Image.fromarray(item["rgba"], "RGBA").save(split_p, "PNG", compress_level=1)
-                    im_clean = Image.fromarray(item["cleaned"], "RGBA")
-                    im_clean.save(ext_p, "PNG", compress_level=1)
-                    im_clean.thumbnail((220, 220), Image.Resampling.BILINEAR)
-                    im_clean.save(thumb_p, "PNG", compress_level=1)
-                    h, w = item["cleaned"].shape[:2]
-                    split_rec = {
-                        "id": fname,
-                        "idx": idx,
-                        "source": item["source"],
-                        "rule": item["rule"],
-                        "keep_alpha": bool(item.get("keep_alpha", False)),
-                        "already_cleaned": bool(item.get("already_cleaned", False)),
-                        "src_box": item.get("src_box"),
-                        "include": True,
-                        "w": int(w),
-                        "h": int(h),
-                    }
-                    clean_rec = {
-                        "id": fname,
-                        "idx": idx,
-                        "source": item["source"],
-                        "rule": item["rule"],
-                        "keep_alpha": bool(item.get("keep_alpha", False)),
-                        "has_src_box": bool(item.get("src_box")),
-                        "tuned": False,
-                        "tune": None,
-                        "include": True,
-                        "w": int(w),
-                        "h": int(h),
-                        "url": f"/api/session/{sid}/file/thumbs/{fname}",
-                    }
-                    return (split_rec, clean_rec)
-
-                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    saved_pairs = list(pool.map(save_unified, save_jobs))
-
-                split_meta = [p[0] for p in saved_pairs]
-                clean_meta = [p[1] for p in saved_pairs]
                 dirs["split_manifest"].write_text(json.dumps(split_meta, ensure_ascii=False, indent=2), encoding="utf-8")
                 dirs["manifest"].write_text(json.dumps(clean_meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -702,13 +810,13 @@ class StickyHandler(BaseHTTPRequestHandler):
 
                 new_items = []
                 if mode == "sheet":
-                    arr = np.array(Image.open(src_p).convert("RGBA"))
+                    arr = load_rgba_capped(src_p)
                     new_items.append({
                         "rgba": arr, "cleaned": arr, "keep_alpha": False,
                         "rule": "sheet", "source": src_name, "already_cleaned": False, "src_box": None,
                     })
                 elif mode == "ai":
-                    arr = np.array(Image.open(src_p).convert("RGBA"))
+                    arr = load_rgba_capped(src_p)
                     raw_ai = ai_split_sheet(arr[:, :, :3], min_area=min_area)
                     for rgba, ka, fr, sbox in raw_ai:
                         new_items.append({
@@ -724,6 +832,7 @@ class StickyHandler(BaseHTTPRequestHandler):
                             "rule": classify_shape(cleaned), "source": src_name,
                             "already_cleaned": False, "src_box": None,
                         })
+                    del arr
                 else:
                     pieces, _ = split_and_classify_image(src_p, split_multi=(mode != "single"), min_area=min_area)
                     for item in pieces:
@@ -764,6 +873,8 @@ class StickyHandler(BaseHTTPRequestHandler):
 
                 dirs["split_manifest"].write_text(json.dumps(split_meta, ensure_ascii=False, indent=2), encoding="utf-8")
                 dirs["manifest"].write_text(json.dumps(clean_meta, ensure_ascii=False, indent=2), encoding="utf-8")
+                del new_items
+                gc.collect()
                 self._send_json(HTTPStatus.OK, {
                     "source": src_name,
                     "added_count": len(added),
@@ -788,8 +899,7 @@ class StickyHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Kaynak görsel bulunamadı."})
                     return
 
-                import numpy as np
-                src_full = np.array(Image.open(src_p).convert("RGBA"))
+                src_full = load_rgba_capped(src_p)
                 cleaned, rule, src_box = extract_manual_box(src_full, box, bg_mode=bg_mode, bg_tolerance=bg_tolerance)
                 x0, y0, x1, y1 = src_box
                 raw_crop = src_full[y0:y1, x0:x1]
@@ -1165,13 +1275,14 @@ class StickyHandler(BaseHTTPRequestHandler):
                 include_raw = bool(data.get("include_raw", False))
                 reset_flag = bool(data.get("reset", False))
 
-                arr = np.array(Image.open(split_p).convert("RGBA"))
+                with Image.open(split_p) as im_sp:
+                    arr = np.array(im_sp.convert("RGBA"))
                 src_box = s_item.get("src_box")
                 src_full = None
                 if src_box and s_item.get("source"):
                     full_p = dirs["sources"] / s_item["source"]
                     if full_p.is_file():
-                        src_full = np.array(Image.open(full_p).convert("RGBA"))
+                        src_full = load_rgba_capped(full_p)
 
                 if reset_flag:
                     tuned = clean_piece_background(
@@ -1420,6 +1531,12 @@ class StickyHandler(BaseHTTPRequestHandler):
                         save_all=True,
                         append_images=pdf_images[1:],
                     )
+                for im_p in pdf_images:
+                    im_p.close()
+                for im_p in pages:
+                    im_p.close()
+                del pdf_images, pages
+                gc.collect()
 
                 self._send_json(HTTPStatus.OK, {
                     "stats": stats,
