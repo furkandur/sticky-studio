@@ -292,6 +292,11 @@
             <small>Bütün sayfa oran korunarak yerleştirilir.</small>
           </div>
 
+          <button type="button" id="btn-open-size-overrides" class="btn btn-ghost full-w size-override-btn">
+            <span>Sticker Bazında Özel Boyut</span>
+            <span class="badge" id="custom-size-count">0</span>
+          </button>
+
           <hr />
           <h3>Kağıt &amp; Baskı</h3>
 
@@ -525,6 +530,25 @@
               Arka planı silme (Ham)
             </label>
           </div>
+
+          <div class="tune-size-box">
+            <div class="slider-head">
+              <label for="tune-custom-cm">Özel Baskı Boyutu (İstisna)</label>
+              <button type="button" id="tune-custom-clear" class="link-btn hidden">Varsayılana Dön</button>
+            </div>
+            <div class="field-pair">
+              <select id="tune-custom-axis">
+                <option value="">Kategori Ekseni</option>
+                <option value="width">Genişlik</option>
+                <option value="height">Yükseklik</option>
+              </select>
+              <div class="unit-input">
+                <input id="tune-custom-cm" type="number" min="0.4" max="40" step="0.1" placeholder="Varsayılan" />
+                <span>cm</span>
+              </div>
+            </div>
+            <div class="slider-hint">Boş bırakırsanız sticker kendi kategorisinin cm uzunluğunu kullanır.</div>
+          </div>
         </div>
       </div>
 
@@ -569,6 +593,37 @@
         <div class="bar-actions">
           <button type="button" class="btn btn-ghost btn-sm" data-crop-close>Kapat</button>
           <button type="button" id="crop-add-btn" class="btn btn-primary btn-sm" disabled>Sticker Olarak Ekle</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Per-Sticker Custom Size Exceptions Modal (Step 3) -->
+  <div id="size-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="size-modal-title">
+    <div class="modal-backdrop" data-size-close></div>
+    <div class="modal-content size-modal-content">
+      <div class="modal-head">
+        <div>
+          <span id="size-modal-title">Sticker Bazında Özel Boyut İstisnaları</span>
+          <span class="micro-inline" style="margin-left:8px">Boş bırakılanlar kategori boyutunu kullanır</span>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" data-size-close>Kapat ×</button>
+      </div>
+      <div class="size-modal-bar">
+        <div class="filter-bar" id="size-filter-bar">
+          <button type="button" class="filter-chip active" data-size-filter="all">Tümü</button>
+          <button type="button" class="filter-chip" data-size-filter="custom">Özel Boyutlu (<span id="size-cnt-custom">0</span>)</button>
+          <button type="button" class="filter-chip" data-size-filter="unique">Unique</button>
+          <button type="button" class="filter-chip" data-size-filter="rect">Dörtgen</button>
+          <button type="button" class="filter-chip" data-size-filter="sheet">Tam Sayfa</button>
+        </div>
+      </div>
+      <div id="size-overrides-grid" class="size-overrides-grid"></div>
+      <div class="tune-foot">
+        <button type="button" id="size-clear-all" class="btn btn-ghost btn-sm">Tüm İstisnaları Temizle</button>
+        <div class="bar-actions">
+          <button type="button" class="btn btn-ghost btn-sm" data-size-close>Kapat</button>
+          <button type="button" id="size-apply-layout" class="btn btn-primary btn-sm">Uygula &amp; Sayfaları Oluştur</button>
         </div>
       </div>
     </div>

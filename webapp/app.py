@@ -852,6 +852,12 @@ class StickyHandler(BaseHTTPRequestHandler):
                                 m["rule"] = data["rule"]
                             if "include" in data:
                                 m["include"] = bool(data["include"])
+                            if "custom_cm" in data:
+                                val = data["custom_cm"]
+                                m["custom_cm"] = float(val) if (val is not None and str(val).strip() != "" and float(val) > 0) else None
+                            if "custom_axis" in data:
+                                ax = data["custom_axis"]
+                                m["custom_axis"] = ax if ax in ("width", "height") else None
                     for s in split_manifest:
                         if s["id"] == piece_id:
                             if data.get("rule") in ("unique", "rect", "sheet"):
@@ -1326,7 +1332,7 @@ class StickyHandler(BaseHTTPRequestHandler):
                 manifest = json.loads(dirs["manifest"].read_text(encoding="utf-8"))
                 by_id = {m["id"]: m for m in manifest}
 
-                # Apply user overrides (include flag + rule toggle)
+                # Apply user overrides (include flag, rule toggle, per-sticker custom cm size exception)
                 overrides = data.get("overrides", {})
                 selected = []
                 for m in manifest:
@@ -1340,11 +1346,20 @@ class StickyHandler(BaseHTTPRequestHandler):
                     st_path = dirs["extracted"] / m["id"]
                     if not st_path.is_file():
                         continue
+                    raw_cm = ov.get("custom_cm") if "custom_cm" in ov else m.get("custom_cm")
+                    try:
+                        custom_cm = float(raw_cm) if (raw_cm is not None and str(raw_cm).strip() != "" and float(raw_cm) > 0) else None
+                    except (TypeError, ValueError):
+                        custom_cm = None
+                    raw_axis = ov.get("custom_axis") if "custom_axis" in ov else m.get("custom_axis")
+                    custom_axis = raw_axis if raw_axis in ("width", "height") else None
                     selected.append({
                         "id": m["id"],
                         "path": st_path,
                         "rule": rule,
                         "keep_alpha": bool(m.get("keep_alpha", False)),
+                        "custom_cm": custom_cm,
+                        "custom_axis": custom_axis,
                     })
 
                 if not selected:

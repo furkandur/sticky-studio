@@ -4,6 +4,13 @@ Bu proje [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) biçimini taki
 
 ## [Unreleased]
 
+## [2.3.0] — 2026-12-31
+### Eklendi
+- **Sticker Bazında Özel Boyut İstisnaları (`cm`):**
+  - Her sticker için isteğe bağlı özel `cm` uzunluğu ve eksen (**Genişlik / Yükseklik / Kategori Ekseni**) tanımlanabilir; boş bırakılan stickerlar kendi kategorisinin (`Unique` / `Dörtgen` / `Tam Sayfa`) varsayılan uzunluğunu kullanmaya devam eder.
+  - **Adım 3 (*Baskı Sayfaları*)** sol paneline **Sticker Bazında Özel Boyut** düğmesi ve görsel toplu yönetim penceresi (`#size-modal` — kategori filtreleme, tekil/toplu temizleme, doğrudan *Uygula & Sayfaları Oluştur*) eklendi.
+  - **Adım 2 (*Sticker Atölyesi*)** içindeki **Düzenle** penceresine de özel baskı boyutu alanı ve kart üzerinde mor istisna etiketi (ör. `G 4.5 cm`) eklendi.
+
 ## [2.2.0] — 2026-12-29
 ### İyileştirildi
 - **2D MaxRects (BSSF) Sayfa Yerleşim Motoru:** Eski 1 boyutlu satır yerleşimi yerine 2 boyutlu `MaxRects` kutu yerleşim algoritması (`_MaxRectsBin`) eklendi.

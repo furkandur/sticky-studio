@@ -1899,11 +1899,36 @@ def tune_piece_background(
     return crop_rgba(out_rgba, pad=2), raw_view
 
 
-def _resize_piece(rgba: np.ndarray, rule: str, opts: LayoutOptions) -> np.ndarray:
+def _resize_piece(
+    rgba: np.ndarray,
+    rule: str,
+    opts: LayoutOptions,
+    custom_cm: Optional[float] = None,
+    custom_axis: Optional[str] = None,
+) -> np.ndarray:
     px_per_cm = opts.dpi / 2.54
     img = Image.fromarray(rgba, "RGBA")
     w, h = img.size
-    if rule == "rect":
+
+    # Use per-sticker size exception if defined; otherwise fall back to category default
+    if custom_cm is not None and float(custom_cm) > 0:
+        cm_val = max(0.3, min(40.0, float(custom_cm)))
+        if custom_axis in ("width", "height"):
+            axis = custom_axis
+        elif rule == "rect":
+            axis = opts.rect_axis
+        elif rule == "sheet":
+            axis = opts.sheet_axis
+        else:
+            axis = opts.unique_axis
+        target_px = max(8, int(round(cm_val * px_per_cm)))
+        if axis == "width":
+            new_w = target_px
+            new_h = max(1, int(round(h * (new_w / max(1, w)))))
+        else:
+            new_h = target_px
+            new_w = max(1, int(round(w * (new_h / max(1, h)))))
+    elif rule == "rect":
         target_px = max(8, int(round(opts.rect_cm * px_per_cm)))
         if opts.rect_axis == "height":
             new_h = target_px
@@ -2086,12 +2111,17 @@ def render_pages(
     rect_count = 0
     unique_count = 0
     sheet_count = 0
+    custom_sized_count = 0
     total = len(stickers)
     for i, st in enumerate(stickers, start=1):
         arr = np.array(Image.open(st["path"]).convert("RGBA"))
         rule = st.get("rule", "unique")
         keep_alpha = bool(st.get("keep_alpha", False))
-        resized = _resize_piece(arr, rule, opts)
+        custom_cm = st.get("custom_cm")
+        custom_axis = st.get("custom_axis")
+        if custom_cm is not None and float(custom_cm) > 0:
+            custom_sized_count += 1
+        resized = _resize_piece(arr, rule, opts, custom_cm=custom_cm, custom_axis=custom_axis)
         if rule == "sheet":
             final = _add_rect_cutline(resized, border_px=2 if opts.cutline else 0, white_pad_px=0)
         elif keep_alpha:
@@ -2177,6 +2207,7 @@ def render_pages(
         "rect_count": rect_count,
         "unique_count": unique_count,
         "sheet_count": sheet_count,
+        "custom_sized_count": custom_sized_count,
         "page_count": len(pages),
         "per_page_counts": per_page_counts,
         "bg_mode": opts.bg_mode,

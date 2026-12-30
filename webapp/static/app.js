@@ -8,6 +8,7 @@ const state = {
   stickers: [],       // [{ id, idx, source, rule, keep_alpha, has_src_box, tuned, tune, include, w, h, url }]
   viewMode: "source", // Default: "source" (Sayfaya Göre), optional "category"
   filter: "all",        // "all" | "unique" | "rect" | "sheet" | "excluded"
+  sizeFilter: "all",    // "all" | "custom" | "unique" | "rect" | "sheet"
   pages: [],
 };
 
@@ -308,6 +309,32 @@ async function runProcessAll() {
 
 /* ── Step 2: Unified Studio Rendering (Zero Scroll Jump!) ────────── */
 
+function getCategoryDefaultSize(rule) {
+  if (rule === "rect") {
+    return { axis: $("opt-rect-axis").value, cm: parseFloat($("opt-rect-cm").value) || 2.0 };
+  }
+  if (rule === "sheet") {
+    return { axis: $("opt-sheet-axis").value, cm: parseFloat($("opt-sheet-cm").value) || 7.0 };
+  }
+  return { axis: $("opt-unique-axis").value, cm: parseFloat($("opt-unique-cm").value) || 1.5 };
+}
+
+function formatCustomSizeBadge(st) {
+  if (!st || !(st.custom_cm > 0)) return "";
+  const ax = st.custom_axis || getCategoryDefaultSize(st.rule).axis;
+  return `${ax === "width" ? "G" : "Y"} ${Number(st.custom_cm).toFixed(1).replace(/\.0$/, "")} cm`;
+}
+
+function updateCustomSizeCountBadge() {
+  const cnt = state.stickers.filter((s) => s.include && s.custom_cm > 0).length;
+  const b = $("custom-size-count");
+  if (b) b.textContent = cnt;
+  const btn = $("btn-open-size-overrides");
+  if (btn) btn.classList.toggle("has-custom", cnt > 0);
+  const mc = $("size-cnt-custom");
+  if (mc) mc.textContent = cnt;
+}
+
 function updateStudioCounts() {
   let inc = 0, u = 0, r = 0, sh = 0, ex = 0;
   state.stickers.forEach((s) => {
@@ -324,13 +351,16 @@ function updateStudioCounts() {
   $("cnt-excluded").textContent = ex;
   $("pill-count-2").textContent = inc;
   $("btn-go-step-3").disabled = inc === 0;
+  updateCustomSizeCountBadge();
 }
 
 function stickerCardHtml(s, cacheTs) {
+  const sizeBadge = formatCustomSizeBadge(s);
   return `
     <div class="st-card rule-${s.rule} ${s.include ? "" : "excluded"}" data-id="${escapeHtml(s.id)}">
       <div class="st-img-wrap checker" data-toggle-inc="${escapeHtml(s.id)}" title="${s.include ? "Hariç tutmak için tıklayın" : "Tekrar dahil etmek için tıklayın"}">
         <span class="st-check">${s.include ? "✓" : ""}</span>
+        ${sizeBadge ? `<span class="st-size-tag" title="Özel baskı boyutu istisnası">${sizeBadge}</span>` : ""}
         <img src="${s.url}?t=${cacheTs}" alt="${escapeHtml(s.source)}" loading="lazy" />
       </div>
       <div class="st-foot">
@@ -339,12 +369,32 @@ function stickerCardHtml(s, cacheTs) {
           <option value="rect" ${s.rule === "rect" ? "selected" : ""}>Dörtgen</option>
           <option value="sheet" ${s.rule === "sheet" ? "selected" : ""}>Tam Sayfa</option>
         </select>
-        <button type="button" class="tune-trigger ${s.tuned ? "tuned" : ""}" data-tune-id="${escapeHtml(s.id)}" title="Fırça, Sihirli Değnek, AI ve Slider ile düzenle">
+        <button type="button" class="tune-trigger ${s.tuned ? "tuned" : ""}" data-tune-id="${escapeHtml(s.id)}" title="Fırça, Sihirli Değnek, AI, Slider ve Özel Boyut">
           Düzenle
         </button>
       </div>
     </div>
   `;
+}
+
+function refreshCardSizeTagInPlace(st) {
+  const card = $("studio-container").querySelector(`.st-card[data-id="${CSS.escape(st.id)}"]`);
+  if (!card) return;
+  const wrap = card.querySelector(".st-img-wrap");
+  if (!wrap) return;
+  let tag = wrap.querySelector(".st-size-tag");
+  const txt = formatCustomSizeBadge(st);
+  if (txt) {
+    if (!tag) {
+      tag = document.createElement("span");
+      tag.className = "st-size-tag";
+      tag.title = "Özel baskı boyutu istisnası";
+      wrap.appendChild(tag);
+    }
+    tag.textContent = txt;
+  } else if (tag) {
+    tag.remove();
+  }
 }
 
 function syncStickerUpdateToServer(id, patch) {
@@ -815,6 +865,13 @@ function openTuneModal(id) {
   $("tune-use-ai").checked = saved.use_ai !== undefined ? saved.use_ai : state.aiAvailable;
   $("tune-ai-card").classList.toggle("hidden", !state.aiAvailable);
 
+  // Per-sticker custom size exception inside Editor modal
+  const defSz = getCategoryDefaultSize(st.rule);
+  $("tune-custom-axis").value = st.custom_axis || "";
+  $("tune-custom-cm").value = st.custom_cm > 0 ? st.custom_cm : "";
+  $("tune-custom-cm").placeholder = `${defSz.cm}`;
+  $("tune-custom-clear").classList.toggle("hidden", !(st.custom_cm > 0));
+
   $("tune-crop-wrap").classList.toggle("hidden", !st.has_src_box);
   $("tune-modal-title").textContent = `Düzenle · ${st.source}`;
   $("tune-dims").textContent = `${st.w}×${st.h}`;
@@ -856,6 +913,17 @@ async function saveTuneModal(reset = false) {
       item.h = data.h;
       item.tuned = data.tuned;
       item.tune = data.tune;
+      if (reset) {
+        item.custom_cm = null;
+        item.custom_axis = null;
+      } else {
+        const rawCm = parseFloat($("tune-custom-cm").value);
+        item.custom_cm = Number.isFinite(rawCm) && rawCm > 0 ? rawCm : null;
+        item.custom_axis = item.custom_cm ? ($("tune-custom-axis").value || null) : null;
+      }
+      syncStickerUpdateToServer(id, { custom_cm: item.custom_cm, custom_axis: item.custom_axis });
+      refreshCardSizeTagInPlace(item);
+      updateCustomSizeCountBadge();
     }
     const card = $("studio-container").querySelector(`.st-card[data-id="${CSS.escape(id)}"]`);
     if (card) {
@@ -1063,6 +1131,143 @@ function initCropEvents() {
   });
 }
 
+/* ── Per-Sticker Size Overrides Modal (Step 3) ───────────────────── */
+
+function renderSizeOverridesModal() {
+  updateCustomSizeCountBadge();
+  const grid = $("size-overrides-grid");
+  const included = state.stickers.filter((s) => s.include);
+  const list = included.filter((s) => {
+    if (state.sizeFilter === "custom") return s.custom_cm > 0;
+    if (state.sizeFilter === "all") return true;
+    return s.rule === state.sizeFilter;
+  });
+
+  if (!list.length) {
+    grid.innerHTML = `<div class="empty-state">Bu filtrede sticker yok.</div>`;
+    return;
+  }
+
+  const ts = Date.now();
+  grid.innerHTML = list.map((s) => {
+    const def = getCategoryDefaultSize(s.rule);
+    const hasCustom = s.custom_cm > 0;
+    const ruleLabel = s.rule === "rect" ? "Dörtgen" : s.rule === "sheet" ? "Tam Sayfa" : "Unique";
+    const defText = `Varsayılan: ${def.axis === "width" ? "G" : "Y"} ${def.cm} cm`;
+    return `
+      <div class="so-card ${hasCustom ? "is-custom" : ""}" data-so-id="${escapeHtml(s.id)}">
+        <div class="so-thumb checker">
+          <span class="so-rule-tag ${s.rule}">${ruleLabel}</span>
+          ${hasCustom ? `<button type="button" class="so-clear" data-so-clear="${escapeHtml(s.id)}" title="Kategori varsayılanına dön">×</button>` : ""}
+          <img src="${s.url}?t=${ts}" alt="${escapeHtml(s.source)}" loading="lazy" />
+        </div>
+        <div class="so-controls">
+          <div class="so-row">
+            <select data-so-axis="${escapeHtml(s.id)}" aria-label="Özel eksen">
+              <option value="" ${!s.custom_axis ? "selected" : ""}>Varsayılan</option>
+              <option value="width" ${s.custom_axis === "width" ? "selected" : ""}>Genişlik</option>
+              <option value="height" ${s.custom_axis === "height" ? "selected" : ""}>Yükseklik</option>
+            </select>
+            <div class="unit-input">
+              <input type="number" min="0.4" max="40" step="0.1" data-so-cm="${escapeHtml(s.id)}" value="${hasCustom ? s.custom_cm : ""}" placeholder="${def.cm}" />
+              <span>cm</span>
+            </div>
+          </div>
+          <div class="so-hint">${hasCustom ? `Özel: ${(s.custom_axis || def.axis) === "width" ? "G" : "Y"} ${s.custom_cm} cm` : defText}</div>
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  const updateSoCardUi = (card, st) => {
+    const def = getCategoryDefaultSize(st.rule);
+    const hasCustom = st.custom_cm > 0;
+    card.classList.toggle("is-custom", hasCustom);
+    const hint = card.querySelector(".so-hint");
+    if (hint) {
+      hint.textContent = hasCustom
+        ? `Özel: ${(st.custom_axis || def.axis) === "width" ? "G" : "Y"} ${st.custom_cm} cm`
+        : `Varsayılan: ${def.axis === "width" ? "G" : "Y"} ${def.cm} cm`;
+    }
+    const thumb = card.querySelector(".so-thumb");
+    let clr = thumb.querySelector(".so-clear");
+    if (hasCustom && !clr) {
+      clr = document.createElement("button");
+      clr.type = "button";
+      clr.className = "so-clear";
+      clr.title = "Kategori varsayılanına dön";
+      clr.textContent = "×";
+      clr.addEventListener("click", () => clearOne(card, st));
+      thumb.appendChild(clr);
+    } else if (!hasCustom && clr) {
+      clr.remove();
+    }
+    refreshCardSizeTagInPlace(st);
+    updateCustomSizeCountBadge();
+  };
+
+  const clearOne = (card, st) => {
+    st.custom_cm = null;
+    st.custom_axis = null;
+    const inp = card.querySelector("[data-so-cm]");
+    const sel = card.querySelector("[data-so-axis]");
+    if (inp) inp.value = "";
+    if (sel) sel.value = "";
+    syncStickerUpdateToServer(st.id, { custom_cm: null, custom_axis: null });
+    updateSoCardUi(card, st);
+  };
+
+  grid.querySelectorAll("[data-so-cm]").forEach((inp) => {
+    inp.addEventListener("input", () => {
+      const id = inp.dataset.soCm;
+      const st = state.stickers.find((x) => x.id === id);
+      if (!st) return;
+      const val = parseFloat(inp.value);
+      st.custom_cm = Number.isFinite(val) && val > 0 ? val : null;
+      if (!st.custom_cm) st.custom_axis = null;
+      syncStickerUpdateToServer(id, { custom_cm: st.custom_cm, custom_axis: st.custom_axis });
+      updateSoCardUi(inp.closest(".so-card"), st);
+    });
+  });
+
+  grid.querySelectorAll("[data-so-axis]").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      const id = sel.dataset.soAxis;
+      const st = state.stickers.find((x) => x.id === id);
+      if (!st) return;
+      st.custom_axis = sel.value || null;
+      // If user picked an explicit axis while cm is blank, pre-fill category default cm so override activates cleanly
+      if (st.custom_axis && !(st.custom_cm > 0)) {
+        const def = getCategoryDefaultSize(st.rule);
+        st.custom_cm = def.cm;
+        const inp = sel.closest(".so-card").querySelector("[data-so-cm]");
+        if (inp) inp.value = def.cm;
+      }
+      syncStickerUpdateToServer(id, { custom_cm: st.custom_cm, custom_axis: st.custom_axis });
+      updateSoCardUi(sel.closest(".so-card"), st);
+    });
+  });
+
+  grid.querySelectorAll("[data-so-clear]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const st = state.stickers.find((x) => x.id === btn.dataset.soClear);
+      if (st) clearOne(btn.closest(".so-card"), st);
+    });
+  });
+}
+
+function openSizeOverridesModal() {
+  if (!state.stickers.some((s) => s.include)) {
+    return showStatus("Önce Adım 2'de en az bir sticker hazırlayın.", "error");
+  }
+  renderSizeOverridesModal();
+  $("size-modal").classList.remove("hidden");
+}
+
+function closeSizeOverridesModal() {
+  $("size-modal").classList.add("hidden");
+}
+
 /* ── Step 3: Layout & Export ─────────────────────────────────────── */
 
 function renderPages() {
@@ -1110,7 +1315,14 @@ async function runLayout() {
   showBusy("Stickerlar cm ölçeğinde sayfalara yerleştiriliyor…");
   try {
     const overrides = {};
-    state.stickers.forEach((s) => { overrides[s.id] = { include: s.include, rule: s.rule }; });
+    state.stickers.forEach((s) => {
+      overrides[s.id] = {
+        include: s.include,
+        rule: s.rule,
+        custom_cm: s.custom_cm > 0 ? s.custom_cm : null,
+        custom_axis: s.custom_cm > 0 ? (s.custom_axis || null) : null,
+      };
+    });
     const data = await apiJson("/api/layout", {
       method: "POST",
       body: JSON.stringify({
@@ -1135,8 +1347,9 @@ async function runLayout() {
     });
     state.pages = data.pages || [];
     const st = data.stats;
+    const customPart = st.custom_sized_count > 0 ? `, ${st.custom_sized_count} özel boyutlu` : "";
     $("layout-summary").textContent =
-      `${st.page_count} sayfa · ${st.total_stickers} öğe (Unique: ${st.unique_count}, Dörtgen: ${st.rect_count}, Tam Sayfa: ${st.sheet_count || 0}) · ${st.page_w_px}×${st.page_h_px} px (${st.dpi} DPI, ${st.bg_mode === "transparent" ? "Şeffaf" : "Beyaz"})`;
+      `${st.page_count} sayfa · ${st.total_stickers} öğe (Unique: ${st.unique_count}, Dörtgen: ${st.rect_count}, Tam Sayfa: ${st.sheet_count || 0}${customPart}) · ${st.page_w_px}×${st.page_h_px} px (${st.dpi} DPI, ${st.bg_mode === "transparent" ? "Şeffaf" : "Beyaz"})`;
     $("link-zip").href = data.zip_url;
     $("link-pdf").href = data.pdf_url;
     renderPages();
@@ -1319,12 +1532,50 @@ async function init() {
   });
   $("tune-save").addEventListener("click", () => saveTuneModal(false));
   $("tune-reset").addEventListener("click", () => saveTuneModal(true));
+  $("tune-custom-cm").addEventListener("input", () => {
+    const v = parseFloat($("tune-custom-cm").value);
+    $("tune-custom-clear").classList.toggle("hidden", !(Number.isFinite(v) && v > 0));
+  });
+  $("tune-custom-clear").addEventListener("click", () => {
+    $("tune-custom-cm").value = "";
+    $("tune-custom-axis").value = "";
+    $("tune-custom-clear").classList.add("hidden");
+  });
+
+  // Per-sticker Size Overrides Modal (Step 3)
+  $("btn-open-size-overrides").addEventListener("click", openSizeOverridesModal);
+  document.querySelectorAll("[data-size-close]").forEach((el) => el.addEventListener("click", closeSizeOverridesModal));
+  document.querySelectorAll("[data-size-filter]").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      document.querySelectorAll("[data-size-filter]").forEach((c) => c.classList.remove("active"));
+      chip.classList.add("active");
+      state.sizeFilter = chip.dataset.sizeFilter;
+      renderSizeOverridesModal();
+    });
+  });
+  $("size-clear-all").addEventListener("click", () => {
+    state.stickers.forEach((s) => {
+      if (s.custom_cm > 0 || s.custom_axis) {
+        s.custom_cm = null;
+        s.custom_axis = null;
+        syncStickerUpdateToServer(s.id, { custom_cm: null, custom_axis: null });
+        refreshCardSizeTagInPlace(s);
+      }
+    });
+    renderSizeOverridesModal();
+    showStatus("Tüm özel boyut istisnaları temizlendi; kategori boyutları geçerli.", "success");
+  });
+  $("size-apply-layout").addEventListener("click", async () => {
+    closeSizeOverridesModal();
+    await runLayout();
+  });
 
   document.querySelectorAll("[data-crop-close]").forEach((el) => el.addEventListener("click", closeCropModal));
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       if (!$("tune-modal").classList.contains("hidden")) closeTuneModal();
+      if (!$("size-modal").classList.contains("hidden")) closeSizeOverridesModal();
       if (!$("crop-modal").classList.contains("hidden")) closeCropModal();
       if (!$("modal").classList.contains("hidden")) $("modal").classList.add("hidden");
     }

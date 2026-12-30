@@ -763,6 +763,21 @@ input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px;
 
 .st-card.excluded .st-check { background: var(--surface); color: transparent; border: 1.5px solid var(--border-strong); }
 
+.st-size-tag {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 2;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--accent);
+  color: #fff;
+  font-family: var(--mono);
+  font-size: 0.65rem;
+  font-weight: 700;
+  box-shadow: var(--shadow-sm);
+}
+
 .st-foot {
   position: relative;
   z-index: 2;
@@ -823,6 +838,156 @@ input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px;
 .sheet-box { background: var(--sheet-soft); border-color: var(--sheet-border); }
 .rule-title { font-weight: 700; font-size: 0.84rem; display: flex; align-items: center; gap: 7px; margin-bottom: 8px; }
 .rule-box small { display: block; margin-top: 6px; font-size: 0.74rem; color: var(--muted); }
+
+.size-override-btn {
+  justify-content: space-between;
+  margin-top: 4px;
+  font-size: 0.82rem;
+}
+
+.size-override-btn.has-custom {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.tune-size-box {
+  margin-top: 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.link-btn {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-family: var(--sans);
+  font-size: 0.74rem;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0;
+}
+
+.link-btn:hover { text-decoration: underline; }
+
+/* Per-Sticker Size Overrides Modal */
+.size-modal-content { width: 920px; }
+
+.size-modal-bar {
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.size-overrides-grid {
+  padding: 14px 16px;
+  overflow-y: auto;
+  max-height: 62vh;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 10px;
+  align-content: start;
+}
+
+.so-card {
+  background: var(--surface);
+  border: 1.5px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.so-card.is-custom {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.so-thumb {
+  height: 98px;
+  padding: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+}
+
+.so-thumb img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.so-rule-tag {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 0.65rem;
+  font-weight: 700;
+}
+
+.so-rule-tag.unique { background: var(--unique-soft); color: var(--unique-ink); border: 1px solid var(--unique-border); }
+.so-rule-tag.rect { background: var(--rect-soft); color: var(--rect-ink); border: 1px solid var(--rect-border); }
+.so-rule-tag.sheet { background: var(--sheet-soft); color: var(--sheet-ink); border: 1px solid var(--sheet-border); }
+
+.so-clear {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: none;
+  background: var(--accent);
+  color: #fff;
+  font-size: 0.85rem;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+}
+
+.so-controls {
+  padding: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.so-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+}
+
+.so-row select,
+.so-row input {
+  padding: 5px 6px;
+  font-size: 0.76rem;
+}
+
+.so-row .unit-input input {
+  padding-right: 26px;
+}
+
+.so-row .unit-input span {
+  right: 6px;
+  font-size: 0.68rem;
+}
+
+.so-hint {
+  font-size: 0.68rem;
+  font-family: var(--mono);
+  color: var(--muted);
+}
 
 .dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; display: inline-block; }
 .dot.rect { background: var(--rect); }
